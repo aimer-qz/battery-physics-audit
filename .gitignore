@@ -1,0 +1,44 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Raw downloaded battery archives (reproducible via src/download_and_extract.py)
+data/raw/
+data/processed/*.pkl
+data/processed/**/*.pkl
+data/processed/*.json.gz
+data/processed/**/*.json.gz
+data/processed/dataset_cache/
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz
+paper/main.pdf
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Distribution archives & local manuscript / figures / notes (kept local during peer review)
+dist/
+paper/
+docs/
+figures/
+
+# Internal manuscript packaging scripts & legacy v1 archive (kept local)
+src/build_paper2_review_pack.py
+src/validate_and_package_paper.py
+results/archive_v1/
+*.log

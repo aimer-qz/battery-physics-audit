@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bulletproof v2 Publication-Quality Vector Figure Generator (Elsevier JPS standard).
+"""Bulletproof v2 Publication-Quality Vector Figure Generator (Elsevier Applied Energy standard).
 
 Loads strictly from verified v2 GPU results & Wave 4 unified 400/400 cloud results.
 """
@@ -315,7 +315,7 @@ def plot_fig3(eb_df: pd.DataFrame) -> None:
         dum_l = float(ldf.loc["Dummy-GeoMean", "raw_loss_k5"])
 
         b1 = ax.bar(x - w / 2, raw_l, width=w, color=C_RED, alpha=0.80, edgecolor=C_DARK, linewidth=0.5, label="Raw Model $L_5$")
-        b2 = ax.bar(x + w / 2, iw_l, width=w, color=C_BLUE, alpha=0.88, edgecolor=C_DARK, linewidth=0.5, label="+ Exact IW-APCS $L_5$")
+        b2 = ax.bar(x + w / 2, iw_l, width=w, color=C_BLUE, alpha=0.88, edgecolor=C_DARK, linewidth=0.5, label="+ IW-APCS $L_5$")
         ax.scatter(x, d75_l, marker="D", s=24, color=C_ORANGE, edgecolor=C_DARK, zorder=5, label="Fixed-Discount (0.75x)")
         b1[-2].set_hatch("//"); b1[-1].set_hatch("//")
         b2[-2].set_facecolor("#66C2A5"); b2[-1].set_facecolor(C_GREEN)
@@ -469,7 +469,7 @@ def plot_fig5(eb_df: pd.DataFrame, sum_v4: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figure 6: Wave 4 Exact Bayes IW-APCS vs Fixed-Discount & Flat-q90
+# Figure 6: Wave 4 IW-APCS vs Fixed-Discount & Flat-q90
 # ---------------------------------------------------------------------------
 def plot_fig6(sum_v4: dict) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(13.6, 4.7))
@@ -523,7 +523,7 @@ def plot_fig6(sum_v4: dict) -> None:
     ax.plot(xk, l_raw, marker="x", color=C_RED, linewidth=1.8, linestyle=":", label="Raw Ridge")
     ax.plot(xk, l_d75, marker="D", color=C_ORANGE, linewidth=1.8, linestyle="-.", label="Fixed-Discount (0.75x)")
     ax.plot(xk, l_f90, marker="^", color=C_GREY, linewidth=2.0, linestyle="--", label="Flat-q90 Conformal")
-    ax.plot(xk, l_iw, marker="o", color=C_BLUE, linewidth=2.4, label="Exact IW-APCS (Ours)")
+    ax.plot(xk, l_iw, marker="o", color=C_BLUE, linewidth=2.4, label="IW-APCS (Ours)")
 
     for xi, vi, wf in zip(xk, l_iw, wins_f90):
         if kappas[xi] >= 5:

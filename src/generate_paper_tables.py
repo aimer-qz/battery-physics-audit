@@ -226,15 +226,15 @@ def generate_table3_ood_main(eb_df: pd.DataFrame) -> dict[str, Any]:
     comp_models = [m for m in models if m != "Dummy-GeoMean"]  # LightGBM-Q(opt) competes on equal footing!
 
     lines = [
-        r"\begin{table}[htbp]",
+        r"\begin{table}[p]",
         r"\centering",
-        r"\caption{Module B 5-seed OOD early-life EOL benchmark ($N_0=50$, $n=831$, uniform 180-epoch neural budget). Both pointwise (\texttt{MAPE}, \texttt{MedAPE}, \texttt{RMSLE}, \texttt{Loss}$_5$) and group-nested exact Bayes \texttt{IW-APCS} ($\kappa=5$) results are reported alongside \texttt{Fixed-Discount(0.75)}. Here \texttt{Cov (\%)} denotes empirical one-sided safe coverage $P(\hat{y}\le y)$ under target quantile $\tau_5=83.3\%$ (typically $>90\%$ after importance weighting). All learned models including \texttt{LightGBM-Q(opt)} ($q=1/6$) compete on equal footing; best per panel (excl.\ Dummy) is boldfaced.}",
+        r"\caption{Module B 5-seed OOD early-life EOL benchmark ($N_0=50$, $n=831$, uniform 180-epoch neural budget). Both pointwise (\texttt{MAPE}, \texttt{MedAPE}, \texttt{RMSLE}, \texttt{Loss}$_5$) and group-nested Bayes-motivated \texttt{IW-APCS} ($\kappa=5$) results are reported alongside \texttt{Fixed-Discount(0.75)}. Here \texttt{Cov (\%)} denotes empirical one-sided safe coverage $P(\hat{y}\le y)$ under target quantile $\tau_5=83.3\%$ (typically $>90\%$ after importance weighting). All learned models including \texttt{LightGBM-Q(opt)} ($q=1/6$) compete on equal footing; best per panel (excl.\ Dummy) is boldfaced. Across the 11 learned models (excl.\ Dummy), post-\texttt{IW-APCS} arithmetic mean \texttt{Over25} rates are $2.84\%$ (\texttt{L1}, range $2.02\%$--$3.47\%$), $2.43\%$ (\texttt{L2}, $1.28\%$--$3.68\%$), $4.43\%$ (\texttt{L3}, $2.29\%$--$10.47\%$), and $4.66\%$ (\texttt{L4}, $1.81\%$--$8.66\%$).}",
         r"\label{tab:ood_main}",
-        r"{\renewcommand{\arraystretch}{0.84}\setlength{\tabcolsep}{4pt}%",
+        r"{\renewcommand{\arraystretch}{0.76}\setlength{\tabcolsep}{5.2pt}\setlength{\aboverulesep}{0.25ex}\setlength{\belowrulesep}{0.25ex}%",
         r"\resizebox{\textwidth}{!}{%",
         r"\begin{tabular}{lrrrrrrrrrr}",
         r"\toprule",
-        r"& \multicolumn{5}{c}{Raw Uncalibrated Model} & \multicolumn{1}{c}{\texttt{Disc75}} & \multicolumn{4}{c}{+ Exact Bayes \texttt{IW-APCS} ($\kappa=5$)} \\",
+        r"& \multicolumn{5}{c}{Raw Uncalibrated Model} & \multicolumn{1}{c}{\texttt{Disc75}} & \multicolumn{4}{c}{+ \texttt{IW-APCS} ($\kappa=5$)} \\",
         r"\cmidrule(lr){2-6}\cmidrule(lr){7-7}\cmidrule(lr){8-11}",
         r"Model & MAPE & MedAPE & RMSLE & Over25 & Loss$_5$ & Loss$_5$ & Over25 & Cov (\%) & Loss$_5$ & CVaR-5\% \\",
         r"\midrule",
@@ -401,8 +401,8 @@ def generate_table5_cloud_stress(sum_a: dict[str, Any], sum_v4: dict[str, Any]) 
         r"\centering",
         (
             f"\\caption{{Large-scale C++17 cloud audits across 961-cell corpus. "
-            f"Panel~A reports Track~A retrospective mechanistic identifiability and early-window ($N_0 \\le 100$) extrapolation limitations ({sh_a_done}/{sh_a_tot} shards, {rec_a:,} jobs $\\times$ 250 bootstraps). "
-            f"Panels~B--C report Wave~4 exact Bayes \\texttt{{IW-APCS}} stress grid ({sh_4_done}/{sh_4_tot} shards, {rec_4:,} configs $= 5\\text{{ levels}} \\times 4\\text{{ windows}} \\times 4\\text{{ ablations}} \\times 6\\,\\kappa \\times 1{{,}}000$ portfolios $= {port_4_tex}$ portfolios) against \\texttt{{Disc75}} and \\texttt{{Flat-q90}}. "
+            f"Panel~A reports Track~A retrospective mechanistic identifiability and early-window ($N_0 \\le 100$) extrapolation limitations ({sh_a_done}/{sh_a_tot} shards, {rec_a:,} jobs $\\times$ 250 bootstraps); $N_{{\\text{{fit}}}} / N_{{\\text{{EOL}}}}$ separates the trajectory-fitting sample count from the valid-EOL subset serving as the denominator for EOL \\texttt{{Over25}} metrics. "
+            f"Panels~B--C report Wave~4 population-level Bayes \\texttt{{IW-APCS}} stress grid ({sh_4_done}/{sh_4_tot} shards, {rec_4:,} configs $= 5\\text{{ levels}} \\times 4\\text{{ windows}} \\times 4\\text{{ ablations}} \\times 6\\,\\kappa \\times 1{{,}}000$ portfolios $= {port_4_tex}$ portfolios) against \\texttt{{Disc75}} and \\texttt{{Flat-q90}}. "
             f"In Panel~B, \\texttt{{Cfg.\\ Red.\\ / Flat90}} reports the equal-weight mean of per-configuration relative loss reductions across the 80 configs per $\\kappa$ (preventing extreme OOD loss dominance); by contrast, pooled-mean loss changes (comparing the \\texttt{{IW-APCS Loss}} and \\texttt{{Flat90 Loss}} columns directly) across $\\kappa=\\{{1,2,3,5,10,20\\}}$ are {pooled_str}. Best loss per row is boldfaced.}}"
         ),
         r"\label{tab:cloud_stress}",
@@ -411,7 +411,7 @@ def generate_table5_cloud_stress(sum_a: dict[str, Any], sum_v4: dict[str, Any]) 
         r"\toprule",
         r"\multicolumn{9}{l}{\textit{Panel A: Track A Poly2 Monotonicity Violation \& Mechanistic Identifiability Audit (400/400 Shards)}} \\",
         r"\midrule",
-        r"Window $N_0$ & $N_{\text{cells}}$ & Poly2 Viol.\ (\%) & Boot Viol.\ (\%) & Mech.\ Viol.\ (\%) & $M_{\text{dual}}$ BIC Win (\%) & $M_{\text{sei}}$ RMSE & $M_{\text{dual}}$ RMSE & $M_{\text{dual}}$ Over25 (\%) \\",
+        r"Window $N_0$ & $N_{\text{fit}} / N_{\text{EOL}}$ & Poly2 Viol.\ (\%) & Boot Viol.\ (\%) & Mech.\ Viol.\ (\%) & $M_{\text{dual}}$ BIC Win (\%) & $M_{\text{sei}}$ RMSE & $M_{\text{dual}}$ RMSE & $M_{\text{dual}}$ Over25 (\%) \\",
         r"\midrule",
     ]
     win_rows = sorted(sum_a["by_window"], key=lambda x: (9999 if x["n_win"] == 0 else x["n_win"]))
@@ -419,7 +419,7 @@ def generate_table5_cloud_stress(sum_a: dict[str, Any], sum_v4: dict[str, Any]) 
         nw = int(w["n_win"])
         label = r"Full (post-hoc)" if nw == 0 else f"$N_0={nw}$ (pred.)"
         lines.append(
-            f"{label} & {int(w['n_cells'])} & {w['poly2_viol_pct']:.2f} & {w['boot_poly2_viol_mean_pct']:.2f} & "
+            f"{label} & {int(w['n_cells'])} / {int(w['n_eol_eval'])} & {w['poly2_viol_pct']:.2f} & {w['boot_poly2_viol_mean_pct']:.2f} & "
             f"{w['mech_monotonic_viol_pct']:.2f} & {w['pct_dual_beats_sei_bic']:.2f} & "
             f"{w['sei_rmse_mean']:.5f} & {w['dual_rmse_mean']:.5f} & {w['dual_over25_pct']:.2f} \\\\"
         )
@@ -436,7 +436,7 @@ def generate_table5_cloud_stress(sum_a: dict[str, Any], sum_v4: dict[str, Any]) 
         ),
         r"\midrule",
         (
-            f"\\multicolumn{{9}}{{l}}{{\\textit{{Panel B: Wave 4 Exact Bayes \\texttt{{IW-APCS}} Stress Grid Across $\\kappa$ ({sh_4_done}/{sh_4_tot} Shards, {rec_4:,} Configs)}}}} \\\\"
+            f"\\multicolumn{{9}}{{l}}{{\\textit{{Panel B: Wave 4 Population-Level Bayes \\texttt{{IW-APCS}} Stress Grid Across $\\kappa$ ({sh_4_done}/{sh_4_tot} Shards, {rec_4:,} Configs)}}}} \\\\"
         ),
         r"\midrule",
         r"Penalty $\kappa$ & $\bar{q}^*_{\kappa}$ & Raw Loss & Disc75 Loss & Flat90 Loss & \texttt{IW-APCS} Loss & Cfg.\ Red.\ / Flat90 & Det.\ Win / Flat90 & \texttt{IW} Over25 (\%) \\",

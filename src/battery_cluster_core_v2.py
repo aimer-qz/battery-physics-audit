@@ -37,6 +37,11 @@ def load_battery_pack(pack_path: Path | None = None) -> dict[str, Any]:
             raw = json.loads(zlib.decompress(p.read_bytes()).decode("utf-8"))
             for cell in raw["cells"]:
                 cell["soh_curve"] = [v / 10000.0 for v in cell["soh_1e4"]]
+                if "soh_prefix_1e4_by_w" in cell:
+                    cell["soh_prefix_by_w"] = {
+                        str(k): [x / 10000.0 for x in v]
+                        for k, v in cell["soh_prefix_1e4_by_w"].items()
+                    }
             return raw
     raise FileNotFoundError(f"battery_audit_pack_v2.zlib not found in {candidates}")
 
@@ -78,35 +83,126 @@ def weighted_quantile_pairs(vw: list[tuple[float, float]], tau_prob: float) -> f
     return svw[-1][0]
 
 
+def iw_apcs_shift_with_diag(
+    oof_log_errs: list[float],
+    oof_scales: list[float] | None,
+    kappa: float,
+) -> dict[str, float]:
+    """Compute IW-APCS log-space safety shift alongside truncation/clamp diagnostics."""
+    if not oof_log_errs:
+        return {
+            "q_shift": 0.0,
+            "clip_frac": 0.0,
+            "n_clipped": 0.0,
+            "n_total": 0.0,
+            "zero_clamp_triggered": 0.0,
+            "zero_shift": 1.0,
+        }
+    tau = float(kappa) / (1.0 + float(kappa))
+    n = len(oof_log_errs)
+    clipped = 0
+    if oof_scales is None:
+        vw = []
+        for e in oof_log_errs:
+            ef = float(e)
+            if ef < -4.0 or ef > 4.0:
+                clipped += 1
+            r = math.exp(max(-4.0, min(4.0, ef)))
+            vw.append((r, r))
+        r_star = weighted_quantile_pairs(vw, tau)
+        raw_q = math.log(max(1e-6, r_star))
+        q_shift = max(0.0, raw_q)
+        return {
+            "q_shift": q_shift,
+            "clip_frac": float(clipped) / n,
+            "n_clipped": float(clipped),
+            "n_total": float(n),
+            "zero_clamp_triggered": 1.0 if raw_q < 0.0 else 0.0,
+            "zero_shift": 1.0 if q_shift == 0.0 else 0.0,
+        }
+
+    vw_h = []
+    for e, sig in zip(oof_log_errs, oof_scales):
+        ef = float(e)
+        sf = max(1e-4, float(sig))
+        s_raw = ef / sf
+        if ef < -4.0 or ef > 4.0 or s_raw < -10.0 or s_raw > 10.0:
+            clipped += 1
+        s_val = max(-10.0, min(10.0, s_raw))
+        r_val = math.exp(max(-4.0, min(4.0, ef)))
+        vw_h.append((s_val, sf * r_val))
+    raw_q = weighted_quantile_pairs(vw_h, tau)
+    q_shift = max(0.0, raw_q)
+    return {
+        "q_shift": q_shift,
+        "clip_frac": float(clipped) / n,
+        "n_clipped": float(clipped),
+        "n_total": float(n),
+        "zero_clamp_triggered": 1.0 if raw_q < 0.0 else 0.0,
+        "zero_shift": 1.0 if q_shift == 0.0 else 0.0,
+    }
+
+
 def iw_apcs_shift_from_residuals(
     oof_log_errs: list[float],
     oof_scales: list[float] | None,
     kappa: float,
 ) -> float:
-    """Compute Exact Bayes Importance-Weighted asymmetric log-space safety shift q_iw >= 0.
+    """Compute IW-APCS log-space safety shift q_iw >= 0 (exact homoscedastic analytical; approximate heteroscedastic weighted-quantile)."""
+    return iw_apcs_shift_with_diag(oof_log_errs, oof_scales, kappa)["q_shift"]
 
-    Given OOF ratios R_i = exp(mu_hat_i - ln y_i) = pred_raw_i / y_i (or scaled s_i = err_i / sig_i),
-    the first-order condition of E[L_kappa(gamma * pred_raw, y)] yields:
-      E[R * I(R <= 1/gamma)] / E[R] = kappa / (1 + kappa)
-    For heteroscedastic predictors with positive scale sig_i, s_i = err_i / sig_i is weighted by w_i = sig_i * R_i.
-    """
+
+def direct_oof_risk_opt_shift(
+    oof_log_errs: list[float],
+    oof_scales: list[float] | None,
+    kappa: float,
+    oof_preds_log: list[float] | None = None,
+    oof_y_log: list[float] | None = None,
+) -> float:
+    """Numerically minimize empirical OOF asymmetric loss L_kappa over q in [0, 2.5]."""
     if not oof_log_errs:
         return 0.0
-    tau = float(kappa) / (1.0 + float(kappa))
-    if oof_scales is None:
-        vw = []
-        for e in oof_log_errs:
-            r = math.exp(max(-4.0, min(4.0, float(e))))
-            vw.append((r, r))
-        r_star = weighted_quantile_pairs(vw, tau)
-        return max(0.0, math.log(max(1e-6, r_star)))
+    n = len(oof_log_errs)
+    scales = [max(1e-4, float(s)) for s in oof_scales] if oof_scales is not None else [1.0] * n
+    errs = [float(e) for e in oof_log_errs]
+    use_clipped_log = oof_preds_log is not None and oof_y_log is not None and len(oof_preds_log) == n and len(oof_y_log) == n
+    mus = [float(v) for v in oof_preds_log] if use_clipped_log else []
+    ys = [float(v) for v in oof_y_log] if use_clipped_log else []
+    k = float(kappa)
 
-    vw_h = []
-    for e, sig in zip(oof_log_errs, oof_scales):
-        s_val = max(-10.0, min(10.0, float(e) / max(1e-4, float(sig))))
-        r_val = math.exp(max(-4.0, min(4.0, float(e))))
-        vw_h.append((s_val, max(1e-4, float(sig)) * r_val))
-    return max(0.0, weighted_quantile_pairs(vw_h, tau))
+    def eval_q(q: float) -> float:
+        tot = 0.0
+        if use_clipped_log:
+            for mu, y_l, sg in zip(mus, ys, scales):
+                pred_log = max(2.0, min(9.5, mu - q * sg))
+                r = math.exp(pred_log - y_l) - 1.0
+                tot += (k * r) if r > 0.0 else (-r)
+        else:
+            for e, sg in zip(errs, scales):
+                r = math.exp(max(-6.0, min(6.0, e - q * sg))) - 1.0
+                tot += (k * r) if r > 0.0 else (-r)
+        return tot / n
+
+    best_q = 0.0
+    best_l = eval_q(0.0)
+    # Coarse grid step 0.005 on [0.0, 2.5]
+    for step in range(1, 501):
+        q = step * 0.005
+        loss = eval_q(q)
+        if loss < best_l:
+            best_l = loss
+            best_q = q
+    # Local refinement around best_q (+/- 0.01 at 0.0005 resolution)
+    lo = max(0.0, best_q - 0.01)
+    hi = min(2.5, best_q + 0.01)
+    q = lo
+    while q <= hi + 1e-9:
+        loss = eval_q(q)
+        if loss < best_l:
+            best_l = loss
+            best_q = q
+        q += 0.0005
+    return max(0.0, best_q)
 
 
 _CPP_LIB: Any = None
@@ -260,7 +356,7 @@ def invert_trajectory_mechanistic(
     n_total = len(soh_prefix)
     if lib is not None:
         arr = (ctypes.c_double * n_total)(*soh_prefix)
-        out = (ctypes.c_double * 24)()
+        out = (ctypes.c_double * 25)()
         rc = lib.invert_trajectory_mechanistic_c(arr, n_total, int(n_win), int(n_boot), ctypes.c_uint64(seed), out)
         if rc == 0:
             keys = [
@@ -269,9 +365,9 @@ def invert_trajectory_mechanistic(
                 "bic_sei", "bic_dual", "dual_a", "dual_c", "dual_d", "pow_b",
                 "poly2_violation", "dual_boot_p10", "dual_boot_p50", "dual_boot_p90",
                 "sei_boot_p50", "pow_boot_p50", "boot_poly2_viol_rate",
-                "knee_p05", "knee_p50", "knee_p95",
+                "knee_p05", "knee_p50", "knee_p95", "dual_s0",
             ]
-            return {k: round(float(v), 6) for k, v in zip(keys, list(out))}
+            return {k: round(float(v), 10 if k in ("dual_a", "dual_c", "dual_d", "dual_s0") else 6) for k, v in zip(keys, list(out))}
 
     m = n_total if (n_win <= 0 or n_win > n_total) else n_win
     y = list(soh_prefix[:m])
@@ -336,22 +432,104 @@ def invert_trajectory_mechanistic(
                         hi = mid
                 dual_eol = 0.5 * (lo + hi)
 
-        return sei_eol, lin_eol, pow_eol, dual_eol, sse_s, sse_l, best_p[2], dual_sse, best_p[3], da, dc, dd
+        return sei_eol, lin_eol, pow_eol, dual_eol, sse_s, sse_l, best_p[2], dual_sse, best_p[3], da, dc, dd, s0d
 
-    se, le, pe, de, ss, sl, sp, sd, bb, da, dc, dd = fit_one(y)
+    se, le, pe, de, ss, sl, sp, sd, bb, da, dc, dd, s0d = fit_one(y)
     bic_sei = m * math.log(max(1e-12, ss / m)) + 2.0 * math.log(m)
     bic_dual = m * math.log(max(1e-12, sd / m)) + 4.0 * math.log(m)
     sigma = max(2e-4, min(0.025, math.sqrt(max(1e-10, sd / max(1, m - 4)))))
 
+    def _detect_knee_bw_py(yv: list[float]) -> int:
+        nv = len(yv)
+        if nv < 50:
+            return -1
+        tail_min = min(yv[-5:])
+        if (1.0 - tail_min) * 100.0 < 10.0:
+            return -1
+        sx = 0.5 * (nv - 1) * nv
+        sxx = (nv - 1) * nv * (2 * nv - 1) / 6.0
+        sy = sum(yv)
+        sxy = sum(i * yv[i] for i in range(nv))
+        syy = sum(yv[i] * yv[i] for i in range(nv))
+        den1 = nv * sxx - sx * sx
+        if abs(den1) <= 1e-12:
+            return -1
+        c1_b = (nv * sxy - sx * sy) / den1
+        c0_b = (sy - c1_b * sx) / nv
+        sse1 = max(0.0, syy - c0_b * sy - c1_b * sxy)
+        if sse1 <= 1e-12:
+            return -1
+        k_lo = max(15, int(0.15 * nv))
+        k_hi = min(nv - 15, int(0.85 * nv))
+        if k_hi <= k_lo:
+            return -1
+        best_sse = sse1
+        best_k = -1
+        # Suffix moments for i >= k: cnt, sum(i), sum(i^2), sum(y), sum(i*y)
+        sc = 0
+        sx_s = 0.0
+        sxx_s = 0.0
+        sy_s = 0.0
+        sxy_s = 0.0
+        for idx in range(nv - 1, k_hi, -1):
+            yi = yv[idx]
+            sc += 1
+            sx_s += idx
+            sxx_s += idx * idx
+            sy_s += yi
+            sxy_s += idx * yi
+        for k in range(k_hi, k_lo - 1, -1):
+            yk = yv[k]
+            sc += 1
+            sx_s += k
+            sxx_s += k * k
+            sy_s += yk
+            sxy_s += k * yk
+            kf = float(k)
+            sh = sx_s - kf * sc
+            sxh = sxx_s - kf * sx_s
+            shh = sxx_s - 2.0 * kf * sx_s + kf * kf * sc
+            shy = sxy_s - kf * sy_s
+            # Solve 3x3 normal equations for [c0, c1, c2]
+            m00, m01, m02 = float(nv), sx, sh
+            m11, m12, m22 = sxx, sxh, shh
+            rhs0, rhs1, rhs2 = sy, sxy, shy
+            det = (
+                m00 * (m11 * m22 - m12 * m12)
+                - m01 * (m01 * m22 - m12 * m02)
+                + m02 * (m01 * m12 - m11 * m02)
+            )
+            if abs(det) <= 1e-12:
+                continue
+            c0 = (rhs0 * (m11 * m22 - m12 * m12) - m01 * (rhs1 * m22 - m12 * rhs2) + m02 * (rhs1 * m12 - m11 * rhs2)) / det
+            c1 = (m00 * (rhs1 * m22 - m12 * rhs2) - rhs0 * (m01 * m22 - m12 * m02) + m02 * (m01 * rhs2 - rhs1 * m02)) / det
+            c2 = (m00 * (m11 * rhs2 - rhs1 * m12) - m01 * (m01 * rhs2 - rhs1 * m02) + rhs0 * (m01 * m12 - m11 * m02)) / det
+            s1 = c1
+            s2 = c1 + c2
+            if s2 < -1e-5 and s1 <= 5e-4 and (-s2) > 1.5 * max(1e-5, -s1):
+                sse2 = max(0.0, syy - (c0 * rhs0 + c1 * rhs1 + c2 * rhs2))
+                if sse2 < best_sse:
+                    best_sse = sse2
+                    best_k = k
+        if best_k < 0:
+            return -1
+        if (sse1 - best_sse) / sse1 < 0.25:
+            return -1
+        return int(best_k + 1)
+
     rng = random.Random(seed)
-    b_dual, b_sei, b_pow = [], [], []
+    b_dual, b_sei, b_pow, b_knee = [], [], [], []
     viol_cnt = 0
-    for _ in range(n_boot):
+    for bi in range(n_boot):
         yb = [max(0.1, min(1.25, yi + rng.gauss(0.0, sigma))) for yi in y]
         bse, _, bpe, bde, *_ = fit_one(yb)
         b_dual.append(bde)
         b_sei.append(bse)
         b_pow.append(bpe)
+        if n_win <= 0 and bi < 60:
+            kb = _detect_knee_bw_py(yb)
+            if kb > 0:
+                b_knee.append(float(kb))
         if _poly2_viol_py(yb):
             viol_cnt += 1
 
@@ -366,9 +544,10 @@ def invert_trajectory_mechanistic(
         "dual_rmse": round(math.sqrt(sd / m), 6),
         "bic_sei": round(bic_sei, 4),
         "bic_dual": round(bic_dual, 4),
-        "dual_a": round(da, 7),
-        "dual_c": round(dc, 7),
-        "dual_d": round(dd, 4),
+        "dual_a": round(da, 10),
+        "dual_c": round(dc, 10),
+        "dual_d": round(dd, 10),
+        "dual_s0": round(s0d, 10),
         "pow_b": round(bb, 4),
         "poly2_violation": 1.0 if _poly2_viol_py(y) else 0.0,
         "dual_boot_p10": round(percentile_linear(b_dual, 10.0), 4) if n_boot > 0 else round(de, 4),
@@ -377,9 +556,9 @@ def invert_trajectory_mechanistic(
         "sei_boot_p50": round(percentile_linear(b_sei, 50.0), 4) if n_boot > 0 else round(se, 4),
         "pow_boot_p50": round(percentile_linear(b_pow, 50.0), 4) if n_boot > 0 else round(pe, 4),
         "boot_poly2_viol_rate": round(100.0 * viol_cnt / max(1, n_boot), 2) if n_boot > 0 else (100.0 if _poly2_viol_py(y) else 0.0),
-        "knee_p05": -1.0,
-        "knee_p50": -1.0,
-        "knee_p95": -1.0,
+        "knee_p05": round(percentile_linear(b_knee, 5.0), 4) if b_knee else -1.0,
+        "knee_p50": round(percentile_linear(b_knee, 50.0), 4) if b_knee else -1.0,
+        "knee_p95": round(percentile_linear(b_knee, 95.0), 4) if b_knee else -1.0,
     }
 
 

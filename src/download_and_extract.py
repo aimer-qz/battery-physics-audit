@@ -179,6 +179,35 @@ def load_all_life_labels(labels_zip: Path) -> dict[str, dict[str, int]]:
     return out
 
 
+def load_readme_temp_maps(readmes_zip: Path) -> dict[str, dict[str, float]]:
+    """Parse per-cell ambient temperature tables from official READMEs.zip."""
+    na_map: dict[str, float] = {}
+    zn_map: dict[str, float] = {}
+    if not readmes_zip.exists():
+        return {"NA-ion": na_map, "ZN-coin": zn_map}
+
+    with zipfile.ZipFile(readmes_zip) as zf:
+        if "READMEs/NA-ion_README.md" in zf.namelist():
+            na_txt = zf.read("READMEs/NA-ion_README.md").decode("utf-8", "ignore")
+            for fn, temp_s in re.findall(r"\|\s*([^|\s]+\.xlsx)\s*\|\s*[^|]+?\s*\|\s*(\d+(?:\.\d+)?)\s*\|", na_txt):
+                stem = fn[:-5] if fn.endswith(".xlsx") else fn
+                na_map[f"NA-ion_{stem}.pkl"] = float(temp_s)
+
+        if "READMEs/ZN-coin_README.md" in zf.namelist():
+            zn_txt = zf.read("READMEs/ZN-coin_README.md").decode("utf-8", "ignore")
+            zn_code = {1: 25.0, 2: 30.0, 3: 40.0}
+            for fn, code_s in re.findall(
+                r"\|\s*(ZN-coin_[^|\s]+\.pkl)\s*\|\s*\d+\s*\|\s*\d+\s*\|\s*\d+\s*\|\s*\d+\s*\|\s*\d+\s*\|\s*(\d+)\s*\|",
+                zn_txt,
+            ):
+                temp_v = zn_code.get(int(code_s), 25.0)
+                zn_map[fn] = temp_v
+                # Handle filename variant ZN-coin_2_432-1_... -> ZN-coin_432-1_...
+                if fn.startswith("ZN-coin_432-"):
+                    zn_map[fn.replace("ZN-coin_432-", "ZN-coin_2_432-", 1)] = temp_v
+    return {"NA-ion": na_map, "ZN-coin": zn_map}
+
+
 def infer_chemistry_group(dataset: str, fname: str, cathode: str | None, anode: str | None) -> str:
     txt = f"{dataset} {fname} {cathode or ''} {anode or ''}".upper()
     if "NA-ION" in txt or dataset.upper() == "NA-ION":
@@ -214,32 +243,61 @@ def infer_chemistry_group(dataset: str, fname: str, cathode: str | None, anode: 
     return "Other"
 
 
-def infer_temperature_c(dataset: str, fname: str, cycle_data: list[dict[str, Any]]) -> float:
-    m = re.search(r"[_-](-?\d{1,2})C[_-]", fname)
-    if m:
-        return float(m.group(1))
-    m_tj = re.search(r"CY(\d{2})-", fname)
-    if m_tj:
-        return float(m_tj.group(1))
-    m_calb = re.match(r"CALB_(-?\d+)_", fname)
-    if m_calb:
-        return float(m_calb.group(1))
-    m_na = re.match(r"NA-ion_\d{4}-(\d{2})_", fname)
-    if m_na:
-        return float(m_na.group(1))
+def infer_temperature_c(
+    dataset: str,
+    fname: str,
+    cycle_data: list[dict[str, Any]],
+    readme_temp_maps: dict[str, dict[str, float]] | None = None,
+) -> float:
+    """Infer nominal ambient chamber temperature (deg C) from official metadata."""
+    # Fixed-ambient-chamber datasets per official BatteryLife READMEs
+    fixed_ambient: dict[str, float] = {
+        "CALCE": 25.0,
+        "HNEI": 25.0,
+        "HUST": 30.0,
+        "MATR": 30.0,
+        "RWTH": 25.0,
+        "SDU": 25.0,
+        "Stanford": 30.0,
+        "Stanford_2": 30.0,
+        "UL_PUR": 23.0,
+        "XJTU": 20.0,
+    }
+    if dataset in fixed_ambient:
+        return fixed_ambient[dataset]
 
-    temps: list[float] = []
-    for c in cycle_data[: min(10, len(cycle_data))]:
-        tc = c.get("temperature_in_C")
-        if tc is not None:
-            arr = np.asarray(tc, dtype=float)
-            arr = arr[np.isfinite(arr)]
-            if arr.size > 0:
-                temps.append(float(np.median(arr)))
-    if temps:
-        med = float(np.median(temps))
-        if -30.0 <= med <= 80.0:
-            return round(med, 1)
+    if dataset == "CALB":
+        m_calb = re.match(r"CALB_(-?\d+)_", fname)
+        if m_calb:
+            return float(m_calb.group(1))
+        return 25.0
+
+    if dataset == "Tongji":
+        m_tj = re.search(r"CY(\d{2})-", fname)
+        if m_tj:
+            return float(m_tj.group(1))
+        return 25.0
+
+    if dataset in {"MICH", "MICH_EXP", "SNL"}:
+        # Match temperature token immediately following chemistry token, never cell ID (02C..17C) or trailing C-rate
+        m_chem = re.search(r"_(?:NMC|LFP|NCA|LCO|NMC_LCO)_(-?\d{1,2})C_", fname)
+        if m_chem:
+            return float(m_chem.group(1))
+        return DATASET_DEFAULT_TEMP.get(dataset, 25.0)
+
+    if dataset == "NA-ion":
+        if readme_temp_maps and fname in readme_temp_maps.get("NA-ion", {}):
+            return float(readme_temp_maps["NA-ion"][fname])
+        m_na = re.match(r"NA-ion_\d{4}-(\d{2})_", fname)
+        if m_na:
+            return float(m_na.group(1))
+        return 25.0
+
+    if dataset == "ZN-coin":
+        if readme_temp_maps and fname in readme_temp_maps.get("ZN-coin", {}):
+            return float(readme_temp_maps["ZN-coin"][fname])
+        return 25.0
+
     return DATASET_DEFAULT_TEMP.get(dataset, 25.0)
 
 
@@ -616,8 +674,10 @@ def extract_dem_features_for_window(
     }
 
 
-def process_one_pkl_payload(args: tuple[str, str, bytes, int | None]) -> dict[str, Any] | None:
-    dataset, pkl_name, raw_bytes, eol_official = args
+def process_one_pkl_payload(
+    args: tuple[str, str, bytes, int | None, dict[str, dict[str, float]] | None],
+) -> dict[str, Any] | None:
+    dataset, pkl_name, raw_bytes, eol_official, readme_temp_maps = args
     try:
         obj = pickle.loads(raw_bytes)
     except Exception:
@@ -702,7 +762,7 @@ def process_one_pkl_payload(args: tuple[str, str, bytes, int | None]) -> dict[st
         v_min, v_max = 2.5, 4.2
 
     chem = infer_chemistry_group(dataset, fname, obj.get("cathode_material"), obj.get("anode_material"))
-    temp_c = infer_temperature_c(dataset, fname, cd)
+    temp_c = infer_temperature_c(dataset, fname, cd, readme_temp_maps)
     chg_c = float(np.median(chg_c_vals)) if chg_c_vals else 1.0
     dis_c = float(np.median(dis_c_vals)) if dis_c_vals else 1.0
     protocol_key = f"{dataset}_{chem}_T{int(round(temp_c))}_C{round(chg_c, 1)}_{round(dis_c, 1)}"
@@ -721,12 +781,23 @@ def process_one_pkl_payload(args: tuple[str, str, bytes, int | None]) -> dict[st
     denom_eol = float(eol_official) if (eol_official is not None and eol_official > 0) else float(n_valid)
     knee_ratio = round(knee_cycle / denom_eol, 4) if has_knee else -1.0
 
-    # Extract strictly causal DEM features per early window
+    # Extract strictly causal DEM features & SOH prefix per early window (despike & normalize on prefix [:w0] only)
+    q_dis_raw_np = np.asarray(q_dis_raw, dtype=float)
+    q_chg_raw_np = np.asarray(q_chg_raw, dtype=float)
     dem_windows: dict[int, dict[str, float]] = {}
+    soh_prefix_by_w: dict[int, list[float]] = {}
     for w0 in EARLY_WINDOWS:
         if n_valid >= w0 and (eol_official is None or eol_official > w0):
+            q_dis_w, _ = despike_capacity_series(q_dis_raw_np[:w0])
+            q_chg_w, _ = despike_capacity_series(q_chg_raw_np[:w0])
+            if dataset == "ZN-coin" and w0 >= 12:
+                q_ref_w = float(np.median(q_dis_w[7:12]))
+            else:
+                q_ref_w = float(np.median(q_dis_w[: min(5, w0)]))
+            soh_w = q_dis_w / max(q_ref_w, 1e-6)
+            soh_prefix_by_w[w0] = [round(float(x), 5) for x in soh_w]
             dem_windows[w0] = extract_dem_features_for_window(
-                w0, soh, q_dis_arr, q_chg_arr, segs, v_min, v_max, q_nom, temp_c, chg_c, dis_c
+                w0, soh_w, q_dis_w, q_chg_w, segs[:w0], v_min, v_max, q_nom, temp_c, chg_c, dis_c
             )
 
     manifest = {
@@ -762,6 +833,7 @@ def process_one_pkl_payload(args: tuple[str, str, bytes, int | None]) -> dict[st
     return {
         "manifest": manifest,
         "soh_curve": [round(float(x), 5) for x in soh],
+        "soh_prefix_by_w": soh_prefix_by_w,
         "dem_windows": dem_windows,
     }
 
@@ -770,6 +842,7 @@ def extract_datasets(tier: int, workers_proc: int = 8, rebuild_cache: bool = Fal
     PROC_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     labels_by_ds = load_all_life_labels(RAW_DIR / "Life_labels.zip")
+    readme_temp_maps = load_readme_temp_maps(RAW_DIR / "READMEs.zip")
     zips = dict(TIER1_ZIPS)
     if tier >= 2:
         zips.update(TIER2_ZIPS)
@@ -777,13 +850,16 @@ def extract_datasets(tier: int, workers_proc: int = 8, rebuild_cache: bool = Fal
     dataset_zips = [(k[:-4], RAW_DIR / k) for k in zips if k not in {"Life_labels.zip", "READMEs.zip"}]
     t0 = time.time()
     parsed: list[dict[str, Any]] = []
-    batch_size = 24
+    batch_size = 4
 
     for ds_name, zpath in dataset_zips:
         cache_fp = CACHE_DIR / f"{ds_name}.json.gz"
         if not rebuild_cache and cache_fp.exists():
             with gzip.open(cache_fp, "rt", encoding="utf-8") as cf:
                 ds_parsed = json.load(cf)
+            for rec in ds_parsed:
+                rec["dem_windows"] = {int(k): v for k, v in rec.get("dem_windows", {}).items()}
+                rec["soh_prefix_by_w"] = {int(k): v for k, v in rec.get("soh_prefix_by_w", {}).items()}
             parsed.extend(ds_parsed)
             print(f"[extract] Cached {ds_name:12s} -> {len(ds_parsed):4d} cells", flush=True)
             continue
@@ -803,11 +879,17 @@ def extract_datasets(tier: int, workers_proc: int = 8, rebuild_cache: bool = Fal
                 for pn in batch_names:
                     fname = Path(pn).name
                     eol = lookup_eol_label(ds_name, fname, labels_by_ds)
-                    batch_tasks.append((ds_name, pn, zf.read(pn), eol))
-                with ProcessPoolExecutor(max_workers=workers_proc) as ex:
-                    for res in ex.map(process_one_pkl_payload, batch_tasks, chunksize=2):
+                    batch_tasks.append((ds_name, pn, zf.read(pn), eol, readme_temp_maps))
+                if workers_proc <= 1:
+                    for task in batch_tasks:
+                        res = process_one_pkl_payload(task)
                         if res is not None:
                             ds_parsed.append(res)
+                else:
+                    with ProcessPoolExecutor(max_workers=workers_proc) as ex:
+                        for res in ex.map(process_one_pkl_payload, batch_tasks, chunksize=1):
+                            if res is not None:
+                                ds_parsed.append(res)
                 del batch_tasks
         with gzip.open(cache_fp, "wt", encoding="utf-8") as cf:
             json.dump(ds_parsed, cf)
@@ -866,6 +948,10 @@ def extract_datasets(tier: int, workers_proc: int = 8, rebuild_cache: bool = Fal
         win_feats = {}
         for w0, feats in r["dem_windows"].items():
             win_feats[str(w0)] = [feats[fn] for fn in feature_names]
+        soh_pref_q = {
+            str(w0): [int(round(v * 10000.0)) for v in arr]
+            for w0, arr in r.get("soh_prefix_by_w", {}).items()
+        }
         pack_cells.append({
             "cell_id": m["cell_id"],
             "dataset": m["dataset"],
@@ -881,6 +967,7 @@ def extract_datasets(tier: int, workers_proc: int = 8, rebuild_cache: bool = Fal
             "knee_cycle": m["knee_cycle"],
             "knee_ratio": m["knee_ratio"],
             "soh_1e4": soh_q,
+            "soh_prefix_1e4_by_w": soh_pref_q,
             "dem_by_w": win_feats,
         })
 

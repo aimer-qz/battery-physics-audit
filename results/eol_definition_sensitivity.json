@@ -1,0 +1,61 @@
+{
+  "per_definition_available": {
+    "eol_official": {
+      "n_cells": 831,
+      "L1_raw_mape": 40.26,
+      "L1_raw_loss": 1.4829,
+      "L1_iw_loss": 0.6177,
+      "L4_macro_raw_mape": 245.0,
+      "L4_macro_raw_loss": 11.3427,
+      "L4_macro_iw_loss": 1.1304
+    },
+    "eol_80_nom": {
+      "n_cells": 568,
+      "L1_raw_mape": 36.08,
+      "L1_raw_loss": 1.3231,
+      "L1_iw_loss": 0.6204,
+      "L4_macro_raw_mape": 130.67,
+      "L4_macro_raw_loss": 5.7198,
+      "L4_macro_iw_loss": 0.8933
+    },
+    "eol_80_ref": {
+      "n_cells": 613,
+      "L1_raw_mape": 41.23,
+      "L1_raw_loss": 1.5022,
+      "L1_iw_loss": 0.5898,
+      "L4_macro_raw_mape": 403.87,
+      "L4_macro_raw_loss": 19.534,
+      "L4_macro_iw_loss": 4.477
+    }
+  },
+  "paired_common_subset": {
+    "n_cells": 474,
+    "eol_official": {
+      "n_cells": 474,
+      "L1_raw_mape": 35.07,
+      "L1_raw_loss": 1.3084,
+      "L1_iw_loss": 0.6983,
+      "L4_macro_raw_mape": 146.03,
+      "L4_macro_raw_loss": 6.5577,
+      "L4_macro_iw_loss": 1.0117
+    },
+    "eol_80_nom": {
+      "n_cells": 474,
+      "L1_raw_mape": 35.92,
+      "L1_raw_loss": 1.347,
+      "L1_iw_loss": 0.7178,
+      "L4_macro_raw_mape": 152.96,
+      "L4_macro_raw_loss": 6.8918,
+      "L4_macro_iw_loss": 1.0423
+    },
+    "eol_80_ref": {
+      "n_cells": 474,
+      "L1_raw_mape": 37.11,
+      "L1_raw_loss": 1.3976,
+      "L1_iw_loss": 0.7171,
+      "L4_macro_raw_mape": 134.76,
+      "L4_macro_raw_loss": 6.0628,
+      "L4_macro_iw_loss": 1.1681
+    }
+  }
+}

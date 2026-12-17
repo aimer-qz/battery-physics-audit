@@ -321,7 +321,7 @@ int invert_trajectory_mechanistic_c(
     auto fit_all = [&](const std::vector<double>& yv,
                        double& sei_eol, double& lin_eol, double& pow_eol, double& dual_eol,
                        double& sei_sse, double& lin_sse, double& pow_sse, double& dual_sse,
-                       double& best_b, double& d_a, double& d_c, double& d_d) {
+                       double& best_b, double& d_a, double& d_c, double& d_d, double& d_s0) {
         Fit1Res rs = fit_1basis_nonneg(yv, b_sqrt);
         sei_sse = rs.sse;
         sei_eol = (rs.s0 <= 0.80) ? 1.0 : std::pow((rs.s0 - 0.80) / rs.a, 2.0);
@@ -365,13 +365,14 @@ int invert_trajectory_mechanistic_c(
         d_a = best_rd.a;
         d_c = best_rd.c;
         d_d = best_rd.d;
+        d_s0 = best_rd.s0;
         dual_eol = predict_eol_dual(best_rd.s0, best_rd.a, best_rd.c, best_rd.d);
     };
 
     double sei_eol, lin_eol, pow_eol, dual_eol;
     double sei_sse, lin_sse, pow_sse, dual_sse;
-    double best_b, d_a, d_c, d_d;
-    fit_all(y, sei_eol, lin_eol, pow_eol, dual_eol, sei_sse, lin_sse, pow_sse, dual_sse, best_b, d_a, d_c, d_d);
+    double best_b, d_a, d_c, d_d, d_s0;
+    fit_all(y, sei_eol, lin_eol, pow_eol, dual_eol, sei_sse, lin_sse, pow_sse, dual_sse, best_b, d_a, d_c, d_d, d_s0);
 
     auto calc_bic = [&](double sse, int k_params) -> double {
         double mse = std::max(1e-12, sse / m);
@@ -394,8 +395,8 @@ int invert_trajectory_mechanistic_c(
         for (int i = 0; i < m; ++i) {
             yb[i] = clamp_d(y[i] + ndist(rng), 0.1, 1.25);
         }
-        double b_se, b_le, b_pe, b_de, s1, s2, s3, s4, bb, da, dc, dd;
-        fit_all(yb, b_se, b_le, b_pe, b_de, s1, s2, s3, s4, bb, da, dc, dd);
+        double b_se, b_le, b_pe, b_de, s1, s2, s3, s4, bb, da, dc, dd, ds0;
+        fit_all(yb, b_se, b_le, b_pe, b_de, s1, s2, s3, s4, bb, da, dc, dd, ds0);
         boot_dual.push_back(b_de);
         boot_sei.push_back(b_se);
         boot_pow.push_back(b_pe);
@@ -441,6 +442,7 @@ int invert_trajectory_mechanistic_c(
         out_stats[22] = -1.0;
         out_stats[23] = -1.0;
     }
+    out_stats[24] = d_s0;
     return 0;
 }
 

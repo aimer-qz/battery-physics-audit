@@ -5,10 +5,11 @@ Key methodological upgrades addressing rigorous peer-review standards:
 1. Unified full-trajectory knee definition (only is_full_traj_valid == 1 -> 578 knees; 555 w/ EOL).
 2. Zero label leakage everywhere:
    - L1 uses pure md5(cell_id) hashing (never sorted by eol_official).
-   - Mechanistic inversion priors explicitly receive prefix cell["soh_curve"][:w0].
+   - Mechanistic inversion priors explicitly receive prefix cell["soh_prefix_by_w"][str(w0)].
    - Nested OOF conformal calibration strictly uses group-aware splits (cal_group_ids).
-3. Exact Bayes Importance-Weighted Conformal Calibration (IW-APCS) for relative-error loss L_kappa:
-   - Tau_kappa = kappa / (1 + kappa), evaluated alongside Fixed-Discount(0.75) and Flat-q90 baselines.
+3. Importance-Weighted Conformal Calibration (IW-APCS) for relative-error loss L_kappa:
+   - Exact homoscedastic analytical weighted quantile (tau_kappa = kappa / (1 + kappa)), approximate heteroscedastic
+     weighted-quantile calibration, and bounded numerical Direct-OOF optimization alongside Fixed-Discount(0.75) and Flat-q90.
 4. Strict experimental fairness & statistical rigor:
    - Uniform 180-epoch CosineAnnealingLR training across ALL supervised neural baselines.
    - Multi-seed evaluation (5 seeds on N0=50 main protocol; 3 seeds on N0=30/100 and Module A).
@@ -40,7 +41,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import ElasticNetCV
+from sklearn.linear_model import ElasticNet
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -71,6 +75,18 @@ def set_all_seeds(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _safe_wilcoxon(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
+    d = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    if not np.isfinite(d).all():
+        return float("nan"), float("nan"), float("nan")
+    if np.all(d == 0.0):
+        return 1.0, 1.0, 1.0
+    _, p_less = wilcoxon(d, alternative="less")
+    _, p_greater = wilcoxon(d, alternative="greater")
+    _, p_two = wilcoxon(d, alternative="two-sided")
+    return float(p_less), float(p_greater), float(p_two)
 
 
 def assign_folds_and_cal_groups(cells: list[dict[str, Any]], eval_level: str) -> tuple[np.ndarray, np.ndarray, int]:
@@ -110,15 +126,32 @@ def assign_folds_and_cal_groups(cells: list[dict[str, Any]], eval_level: str) ->
         cgrps = np.array([core.stable_hash_int(f"{c['dataset']}|{c['chemistry_group']}") % 10000 for c in cells], dtype=int)
         return folds, cgrps, len(chems)
 
+    if eval_level == "L4_lodo_dataset":
+        dss = sorted({c["dataset"] for c in cells})
+        dmap = {d: i for i, d in enumerate(dss)}
+        folds = np.array([dmap[c["dataset"]] for c in cells], dtype=int)
+        cgrps = np.array([dmap[c["dataset"]] for c in cells], dtype=int)
+        return folds, cgrps, len(dss)
+
     raise ValueError(eval_level)
+
+
+def get_causal_prefix(cell: dict[str, Any], w0: int) -> list[float]:
+    """Strictly read causal prefix SOH[:w0] computed from prefix-only despiking & normalization."""
+    pref_map = cell.get("soh_prefix_by_w")
+    if pref_map is None or str(w0) not in pref_map:
+        raise KeyError(f"Missing strict causal soh_prefix_by_w['{w0}'] for cell {cell.get('cell_id')}")
+    pref = pref_map[str(w0)]
+    if len(pref) != w0:
+        raise ValueError(f"Causal prefix length mismatch for {cell.get('cell_id')}: expected {w0}, got {len(pref)}")
+    return [float(x) for x in pref]
 
 
 def get_mech_priors(cell: dict[str, Any], w0: int, cache: dict[tuple[str, int], list[float]]) -> list[float]:
     key = (cell["cell_id"], w0)
     if key in cache:
         return cache[key]
-    # Explicitly slice prefix strictly up to observed cycle w0
-    prefix = cell["soh_curve"][:w0]
+    prefix = get_causal_prefix(cell, w0)
     inv = core.invert_trajectory_mechanistic(prefix, n_win=w0, n_boot=0, seed=42)
     pri = [
         float(np.clip(math.log(max(30.0, inv["dual_eol"])), 3.4, 8.5)),
@@ -209,6 +242,24 @@ class MonoPhysNetTraj(nn.Module):
         s_phys = s_anchor - a * self.dsqrt.unsqueeze(0) - c * exp_term
         delta_res = 0.004 * F.softplus(self.res_head(inp) - 2.5)
         pred = s_phys - torch.cumsum(delta_res, dim=-1)
+        return pred, delta_res
+
+
+class MonoNoPhysTraj(nn.Module):
+    """Monotonic ablation without dual-mechanism physics backbone: anchored minus cumsum residual."""
+
+    def __init__(self, dem_dim: int, seq_len: int = 50, horizon: int = 64) -> None:
+        super().__init__()
+        in_d = seq_len + dem_dim
+        self.anchor_head = nn.Sequential(nn.Linear(in_d, 64), nn.GELU(), nn.Linear(64, 1))
+        self.res_head = nn.Sequential(nn.Linear(in_d, 64), nn.GELU(), nn.Linear(64, horizon))
+
+    def forward(self, seq: torch.Tensor, dem: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        s_end = seq[:, -1:]
+        inp = torch.cat([seq, dem], dim=-1)
+        s_anchor = s_end - 0.005 * F.softplus(self.anchor_head(inp) - 3.0)
+        delta_res = 0.004 * F.softplus(self.res_head(inp) - 2.5)
+        pred = s_anchor - torch.cumsum(delta_res, dim=-1)
         return pred, delta_res
 
 
@@ -337,7 +388,7 @@ def compute_mdual_traj_extrap(seq_in: np.ndarray, n0: int, horizon: int) -> np.n
     for i, seq in enumerate(seq_in):
         inv = core.invert_trajectory_mechanistic(seq.tolist(), n_win=n0, n_boot=0, seed=42)
         a, c, d = inv["dual_a"], inv["dual_c"], inv["dual_d"]
-        s0_fit = max(0.85, min(1.15, float(seq[0]) + a))
+        s0_fit = float(inv["dual_s0"])
         e_fut = np.exp(np.clip(d * (n0 + steps) / 1000.0, 0.0, 12.0)) - 1.0
         traj = s0_fit - a * sqrt_fut - c * e_fut
         # Guarantee anchored downward progression relative to seq[-1]
@@ -353,15 +404,18 @@ def run_module_a_trajectory(
     n0: int = 50,
     horizon: int = 64,
     seeds: list[int] = [42, 102, 202],
+    epochs_a: int = 180,
+    eval_levels_a: tuple[str, ...] = ("L1_cell_random", "L2_cross_protocol", "L4_macro_chemistry"),
+    out_dir: Path = RESULTS_DIR,
 ) -> dict[str, Any]:
     w_key = str(n0)
     eligible = [
         c for c in pack["cells"]
         if c["is_full_traj_valid"] == 1 and len(c["soh_curve"]) >= (n0 + horizon) and w_key in c["dem_by_w"]
     ]
-    print(f"\n[Module A v2] N0={n0} -> H={horizon} | eligible={len(eligible)} | seeds={seeds}", flush=True)
+    print(f"\n[Module A v2] N0={n0} -> H={horizon} | eligible={len(eligible)} | seeds={seeds} | epochs={epochs_a}", flush=True)
 
-    seq_in = np.array([c["soh_curve"][:n0] for c in eligible], dtype=np.float32)
+    seq_in = np.array([get_causal_prefix(c, n0) for c in eligible], dtype=np.float32)
     seq_tgt = np.array([c["soh_curve"][n0 : n0 + horizon] for c in eligible], dtype=np.float32)
     dem_arr = np.array([c["dem_by_w"][w_key] for c in eligible], dtype=np.float32)
     last_hist = seq_in[:, -1]
@@ -374,7 +428,6 @@ def run_module_a_trajectory(
     mdual_traj = compute_mdual_traj_extrap(seq_in, n0, horizon)
     gt_phys = audit_trajectory_physics(seq_tgt, last_hist)
 
-    eval_levels_a = ("L1_cell_random", "L2_cross_protocol", "L4_macro_chemistry")
     all_rows = []
     examples_l1 = []
     stat_tests = []
@@ -385,14 +438,16 @@ def run_module_a_trajectory(
 
         # Store per-seed metrics
         per_seed_preds: dict[str, list[np.ndarray]] = {
-            "MLP-Seq": [], "MLP-Seq+CumMin": [],
-            "PatchTST-Seq": [], "PatchTST-Seq+CumMin": [],
+            "MLP-Seq": [], "MLP-Seq+CumMin": [], "MLP-Seq+Isotonic": [],
+            "PatchTST-Seq": [], "PatchTST-Seq+CumMin": [], "PatchTST-Seq+Isotonic": [],
+            "Mono-NoPhys-Traj": [],
             "Mono-PhysNet-Traj": [],
         }
 
         for s_idx, base_seed in enumerate(seeds):
             p_mlp = np.zeros_like(seq_tgt)
             p_ptst = np.zeros_like(seq_tgt)
+            p_nophys = np.zeros_like(seq_tgt)
             p_mono = np.zeros_like(seq_tgt)
 
             for f in range(n_folds):
@@ -407,8 +462,6 @@ def run_module_a_trajectory(
                 x_tr = torch.tensor(seq_in[tr], dtype=torch.float32, device=device)
                 x_te = torch.tensor(seq_in[te], dtype=torch.float32, device=device)
                 y_tr = torch.tensor(seq_tgt[tr], dtype=torch.float32, device=device)
-
-                epochs_a = 180  # Strictly identical training epochs for all 3 neural networks
 
                 # 1. MLP-Seq
                 set_all_seeds(base_seed + 100 + f)
@@ -444,7 +497,26 @@ def run_module_a_trajectory(
                 with torch.no_grad():
                     p_ptst[te] = ptst(x_te, d_te).cpu().numpy()
 
-                # 3. Mono-PhysNet-Traj (identical epochs & same Seq+DEM input)
+                # 3. Mono-NoPhys-Traj (ablation without physics backbone)
+                set_all_seeds(base_seed + 250 + f)
+                npnet = MonoNoPhysTraj(dem_arr.shape[1], seq_len=n0, horizon=horizon).to(device)
+                opt = torch.optim.AdamW(npnet.parameters(), lr=3e-3, weight_decay=1e-4)
+                sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs_a)
+                npnet.train()
+                for _ in range(epochs_a):
+                    opt.zero_grad()
+                    yp, dres = npnet(x_tr, d_tr)
+                    loss = F.mse_loss(yp, y_tr) + 0.02 * torch.mean(dres)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(npnet.parameters(), 2.0)
+                    opt.step()
+                    sched.step()
+                npnet.eval()
+                with torch.no_grad():
+                    yp_np, _ = npnet(x_te, d_te)
+                    p_nophys[te] = yp_np.cpu().numpy()
+
+                # 4. Mono-PhysNet-Traj (identical epochs & same Seq+DEM input)
                 set_all_seeds(base_seed + 300 + f)
                 mnet = MonoPhysNetTraj(dem_arr.shape[1], seq_len=n0, horizon=horizon).to(device)
                 opt = torch.optim.AdamW(mnet.parameters(), lr=3e-3, weight_decay=1e-4)
@@ -465,8 +537,11 @@ def run_module_a_trajectory(
 
             per_seed_preds["MLP-Seq"].append(p_mlp)
             per_seed_preds["MLP-Seq+CumMin"].append(apply_cummin_projection(p_mlp, last_hist))
+            per_seed_preds["MLP-Seq+Isotonic"].append(apply_isotonic_projection(p_mlp, last_hist))
             per_seed_preds["PatchTST-Seq"].append(p_ptst)
             per_seed_preds["PatchTST-Seq+CumMin"].append(apply_cummin_projection(p_ptst, last_hist))
+            per_seed_preds["PatchTST-Seq+Isotonic"].append(apply_isotonic_projection(p_ptst, last_hist))
+            per_seed_preds["Mono-NoPhys-Traj"].append(p_nophys)
             per_seed_preds["Mono-PhysNet-Traj"].append(p_mono)
 
         # Evaluate deterministic & multi-seed models
@@ -485,13 +560,14 @@ def run_module_a_trajectory(
                 "eval_level": lvl, "model": mname, "n_cells": len(eligible), "n_seeds": 1,
                 "traj_rmse_mean": round(rmse, 5), "traj_rmse_std": 0.0,
                 "traj_mae_mean": round(mae, 5), "traj_mae_std": 0.0, **phys,
+                "max_rebound_worst": phys["max_rebound"],
             })
 
         # Multi-seed models
         for mname, plist in per_seed_preds.items():
             rmses = [float(np.sqrt(np.mean((pa - seq_tgt) ** 2))) for pa in plist]
             maes = [float(np.mean(np.abs(pa - seq_tgt))) for pa in plist]
-            # Average physics across seeds
+            # Average physics across seeds + explicit worst-seed max_rebound
             phys_list = [audit_trajectory_physics(pa, last_hist) for pa in plist]
             phys_avg = {k: round(float(np.mean([ph[k] for ph in phys_list])), 5 if "rebound" in k else 2) for k in phys_list[0]}
             all_rows.append({
@@ -501,28 +577,34 @@ def run_module_a_trajectory(
                 "traj_mae_mean": round(float(np.mean(maes)), 5),
                 "traj_mae_std": round(float(np.std(maes)), 5),
                 **phys_avg,
+                "max_rebound_worst": round(float(max(ph["max_rebound"] for ph in phys_list)), 5),
             })
 
-        # Paired Wilcoxon test comparing ensemble-mean Mono-PhysNet-Traj vs strongest post-hoc monotonic baselines
-        mono_mean = np.mean(per_seed_preds["Mono-PhysNet-Traj"], axis=0)
-        mlp_cum_mean = np.mean(per_seed_preds["MLP-Seq+CumMin"], axis=0)
-        ptst_cum_mean = np.mean(per_seed_preds["PatchTST-Seq+CumMin"], axis=0)
-        mae_mono_cell = np.mean(np.abs(mono_mean - seq_tgt), axis=1)
-        for comp_name, comp_pred in [
-            ("MLP-Seq+CumMin", mlp_cum_mean),
-            ("PatchTST-Seq+CumMin", ptst_cum_mean),
-            ("Chronos-Bolt+CumMin", chronos_cum),
-            ("Chronos-Bolt+Isotonic", chronos_iso),
-            ("M_dual-Extrap", mdual_traj),
+        # Paired Wilcoxon test using seed-averaged per-cell MAE vectors (matches traj_mae_mean)
+        def _per_cell_mae(plist: list[np.ndarray]) -> np.ndarray:
+            return np.mean([np.mean(np.abs(pa - seq_tgt), axis=1) for pa in plist], axis=0)
+
+        mae_mono_cell = _per_cell_mae(per_seed_preds["Mono-PhysNet-Traj"])
+        for comp_name, mae_comp_cell in [
+            ("MLP-Seq+CumMin", _per_cell_mae(per_seed_preds["MLP-Seq+CumMin"])),
+            ("MLP-Seq+Isotonic", _per_cell_mae(per_seed_preds["MLP-Seq+Isotonic"])),
+            ("PatchTST-Seq+CumMin", _per_cell_mae(per_seed_preds["PatchTST-Seq+CumMin"])),
+            ("PatchTST-Seq+Isotonic", _per_cell_mae(per_seed_preds["PatchTST-Seq+Isotonic"])),
+            ("Mono-NoPhys-Traj", _per_cell_mae(per_seed_preds["Mono-NoPhys-Traj"])),
+            ("Chronos-Bolt+CumMin", np.mean(np.abs(chronos_cum - seq_tgt), axis=1)),
+            ("Chronos-Bolt+Isotonic", np.mean(np.abs(chronos_iso - seq_tgt), axis=1)),
+            ("M_dual-Extrap", np.mean(np.abs(mdual_traj - seq_tgt), axis=1)),
         ]:
-            mae_comp_cell = np.mean(np.abs(comp_pred - seq_tgt), axis=1)
-            stat_w, p_val = wilcoxon(mae_mono_cell, mae_comp_cell, alternative="less")
+            p_less, p_greater, p_two = _safe_wilcoxon(mae_mono_cell, mae_comp_cell)
             stat_tests.append({
                 "eval_level": lvl,
                 "comparison": f"Mono-PhysNet-Traj vs {comp_name} (cell MAE)",
                 "mono_mean_mae": round(float(np.mean(mae_mono_cell)), 5),
                 "comp_mean_mae": round(float(np.mean(mae_comp_cell)), 5),
-                "wilcoxon_p": float(p_val),
+                "mean_mae_diff": round(float(np.mean(mae_mono_cell - mae_comp_cell)), 6),
+                "wilcoxon_p_less": float(p_less),
+                "wilcoxon_p_greater": float(p_greater),
+                "wilcoxon_p_two_sided": float(p_two),
             })
 
         if lvl == "L1_cell_random":
@@ -543,14 +625,16 @@ def run_module_a_trajectory(
                             "Chronos-Bolt+CumMin": [round(float(v), 5) for v in chronos_cum[idx]],
                             "MLP-Seq": [round(float(v), 5) for v in per_seed_preds["MLP-Seq"][0][idx]],
                             "PatchTST-Seq": [round(float(v), 5) for v in per_seed_preds["PatchTST-Seq"][0][idx]],
+                            "Mono-NoPhys-Traj": [round(float(v), 5) for v in per_seed_preds["Mono-NoPhys-Traj"][0][idx]],
                             "Mono-PhysNet-Traj": [round(float(v), 5) for v in per_seed_preds["Mono-PhysNet-Traj"][0][idx]],
                         },
                     })
                     if len(examples_l1) >= 6:
                         break
 
-    pd.DataFrame(all_rows).to_csv(RESULTS_DIR / "gpu_v2_traj_audit.csv", index=False)
-    print(f"  [OK] Saved gpu_v2_traj_audit.csv ({len(all_rows)} rows)", flush=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(all_rows).to_csv(out_dir / "gpu_v2_traj_audit.csv", index=False)
+    print(f"  [OK] Saved {out_dir / 'gpu_v2_traj_audit.csv'} ({len(all_rows)} rows)", flush=True)
     return {"metrics": all_rows, "examples": examples_l1, "wilcoxon_tests": stat_tests, "gt_physics": gt_phys}
 
 
@@ -560,10 +644,6 @@ def run_module_a_trajectory(
 def _fit_ridge_group_cv(
     X_tr: np.ndarray, y_log_tr: np.ndarray, cgrp_tr: np.ndarray, X_te: np.ndarray
 ) -> np.ndarray:
-    mu = X_tr.mean(axis=0, keepdims=True)
-    sd = np.maximum(1e-5, X_tr.std(axis=0, keepdims=True))
-    Z_tr = np.hstack([np.clip((X_tr - mu) / sd, -8.0, 8.0), np.ones((len(X_tr), 1))])
-    Z_te = np.hstack([np.clip((X_te - mu) / sd, -8.0, 8.0), np.ones((len(X_te), 1))])
     use_g = len(set(cgrp_tr.tolist())) >= 4
     best_lam, best_mse = 2.5, 1e30
     for lam in (0.05, 0.5, 2.5, 12.0, 50.0):
@@ -573,15 +653,23 @@ def _fit_ridge_group_cv(
             mask_tr = ~mask_val
             if np.sum(mask_tr) < 5 or np.sum(mask_val) == 0:
                 continue
-            reg = np.eye(Z_tr.shape[1]) * lam
+            mu_i = X_tr[mask_tr].mean(axis=0, keepdims=True)
+            sd_i = np.maximum(1e-5, X_tr[mask_tr].std(axis=0, keepdims=True))
+            Z_sub_tr = np.hstack([np.clip((X_tr[mask_tr] - mu_i) / sd_i, -8.0, 8.0), np.ones((int(np.sum(mask_tr)), 1))])
+            Z_sub_val = np.hstack([np.clip((X_tr[mask_val] - mu_i) / sd_i, -8.0, 8.0), np.ones((int(np.sum(mask_val)), 1))])
+            reg = np.eye(Z_sub_tr.shape[1]) * lam
             reg[-1, -1] = 1e-8
-            w = np.linalg.solve(Z_tr[mask_tr].T @ Z_tr[mask_tr] + reg, Z_tr[mask_tr].T @ y_log_tr[mask_tr])
-            err = np.clip(Z_tr[mask_val] @ w, 2.3, 9.5) - y_log_tr[mask_val]
+            w = np.linalg.solve(Z_sub_tr.T @ Z_sub_tr + reg, Z_sub_tr.T @ y_log_tr[mask_tr])
+            err = np.clip(Z_sub_val @ w, 2.3, 9.5) - y_log_tr[mask_val]
             sq += float(np.sum(err ** 2))
             cnt += len(err)
         if cnt > 0 and sq / cnt < best_mse:
             best_mse, best_lam = sq / cnt, lam
 
+    mu = X_tr.mean(axis=0, keepdims=True)
+    sd = np.maximum(1e-5, X_tr.std(axis=0, keepdims=True))
+    Z_tr = np.hstack([np.clip((X_tr - mu) / sd, -8.0, 8.0), np.ones((len(X_tr), 1))])
+    Z_te = np.hstack([np.clip((X_te - mu) / sd, -8.0, 8.0), np.ones((len(X_te), 1))])
     reg = np.eye(Z_tr.shape[1]) * best_lam
     reg[-1, -1] = 1e-8
     w = np.linalg.solve(Z_tr.T @ Z_tr + reg, Z_tr.T @ y_log_tr)
@@ -597,6 +685,7 @@ def _train_gpu_eol(
     seq_te: np.ndarray,
     device: torch.device,
     seed: int,
+    epochs: int = 180,
 ) -> tuple[np.ndarray, np.ndarray]:
     set_all_seeds(seed)
     mu_x = X_tr.mean(axis=0, keepdims=True)
@@ -609,7 +698,6 @@ def _train_gpu_eol(
 
     in_dim = X_tr.shape[1]
     base_name = model_name.replace(" (ScaleFree)", "")
-    epochs = 180  # Identical epochs across ALL neural baselines!
     lr = 3.5e-3
 
     if base_name == "MLP-Deep":
@@ -663,18 +751,22 @@ def _predict_classical(
     if model_name == "Dummy-GeoMean":
         return np.full(len(X_te), float(np.mean(y_tr)), dtype=float)
     if model_name == "Severson-ElasticNet":
-        mu = X_dq_tr.mean(axis=0, keepdims=True)
-        sd = np.maximum(1e-5, X_dq_tr.std(axis=0, keepdims=True))
-        Ztr = np.clip((X_dq_tr - mu) / sd, -8.0, 8.0)
-        Zte = np.clip((X_dq_te - mu) / sd, -8.0, 8.0)
-        en = ElasticNetCV(l1_ratio=[0.1, 0.5, 0.9], cv=3, max_iter=2000, random_state=seed)
-        en.fit(Ztr, y_tr)
-        return np.clip(en.predict(Zte), 2.3, 9.5)
+        gs_en = GridSearchCV(
+            make_pipeline(StandardScaler(), ElasticNet(max_iter=2000, random_state=seed)),
+            param_grid={
+                "elasticnet__l1_ratio": [0.1, 0.5, 0.9],
+                "elasticnet__alpha": np.logspace(-4, 0, 12).tolist(),
+            },
+            cv=3,
+            n_jobs=4,
+        )
+        gs_en.fit(X_dq_tr, y_tr)
+        return np.clip(gs_en.predict(X_dq_te), 2.3, 9.5)
     if model_name in ("Ridge-DEM+Mech", "Ridge (ScaleFree)"):
         return _fit_ridge_group_cv(X_tr, y_tr, cgrp_tr, X_te)
-    if model_name == "Chronos-Bolt-ZS":
+    if model_name == "Chronos-Bolt-ForecastStats+DEM4+Ridge":
         return _fit_ridge_group_cv(X_ch_tr, y_tr, cgrp_tr, X_ch_te)
-    if model_name in ("LightGBM-Point", "LightGBM-Q(opt)"):
+    if model_name in ("LightGBM-Point", "LightGBM-Q(unweighted)", "LightGBM-Q(1/Y-wt)"):
         min_child = max(3, min(8, len(X_tr) // 12))
         params: dict[str, Any] = {
             "n_estimators": 140,
@@ -689,9 +781,21 @@ def _predict_classical(
             "n_jobs": 4,
             "verbose": -1,
         }
-        if model_name == "LightGBM-Q(opt)":
+        if model_name == "LightGBM-Q(unweighted)":
             params["objective"] = "quantile"
             params["alpha"] = q_opt
+            reg = lgb.LGBMRegressor(**params)
+            reg.fit(X_tr, y_tr)
+            return np.clip(reg.predict(X_te), 2.3, 9.5)
+        if model_name == "LightGBM-Q(1/Y-wt)":
+            params["objective"] = "quantile"
+            params["alpha"] = q_opt
+            y_raw_tr = np.exp(y_tr)
+            sw_tr = 1.0 / np.maximum(10.0, y_raw_tr)
+            sw_tr = sw_tr / float(np.mean(sw_tr))
+            reg = lgb.LGBMRegressor(**params)
+            reg.fit(X_tr, y_tr_raw := y_raw_tr, sample_weight=sw_tr)
+            return np.clip(np.log(np.maximum(10.0, reg.predict(X_te))), 2.3, 9.5)
         reg = lgb.LGBMRegressor(**params)
         reg.fit(X_tr, y_tr)
         return np.clip(reg.predict(X_te), 2.3, 9.5)
@@ -728,11 +832,34 @@ def compute_metrics_v2(
     }
 
 
+def _cluster_bootstrap_diff(
+    lv_iw: np.ndarray, lv_base: np.ndarray, clusters: np.ndarray, n_boot: int = 1000, seed: int = 42
+) -> tuple[float, float, float]:
+    """Dataset-clustered bootstrap of paired loss difference (iw - base; <0 means IW better)."""
+    uniq = sorted(set(clusters.tolist()))
+    if len(uniq) <= 1:
+        return float("nan"), float("nan"), float("nan")
+    grp_diffs = [lv_iw[clusters == g] - lv_base[clusters == g] for g in uniq]
+    grp_sums = np.array([float(np.sum(d)) for d in grp_diffs], dtype=float)
+    grp_cnts = np.array([len(d) for d in grp_diffs], dtype=float)
+    rng = np.random.default_rng(seed)
+    idx_mat = rng.integers(0, len(uniq), size=(n_boot, len(uniq)))
+    boot_means = np.sum(grp_sums[idx_mat], axis=1) / np.maximum(1.0, np.sum(grp_cnts[idx_mat], axis=1))
+    win_pct = round(100.0 * float(np.mean(boot_means < 0.0)), 2)
+    ci_lo = round(float(np.percentile(boot_means, 2.5)), 8)
+    ci_hi = round(float(np.percentile(boot_means, 97.5)), 8)
+    return win_pct, ci_lo, ci_hi
+
+
 def run_module_b_ood(
     pack: dict[str, Any],
     pipe: Any,
     device: torch.device,
     windows: list[int] = [30, 50, 100],
+    epochs_override: int | None = None,
+    eval_levels_override: tuple[str, ...] | None = None,
+    seeds_override: list[int] | None = None,
+    out_dir: Path = RESULTS_DIR,
 ) -> dict[str, Any]:
     mech_cache: dict[tuple[str, int], list[float]] = {}
     feat_names = pack["feature_names"]
@@ -747,14 +874,16 @@ def run_module_b_ood(
         "Ridge-DEM+Mech",
         "Ridge (ScaleFree)",
         "LightGBM-Point",
-        "LightGBM-Q(opt)",
+        "LightGBM-Q(unweighted)",
+        "LightGBM-Q(1/Y-wt)",
         "MLP-Deep",
         "PatchTST-1D",
         "iTransformer-Tab",
-        "Chronos-Bolt-ZS",
+        "Chronos-Bolt-ForecastStats+DEM4+Ridge",
         "Mono-PhysNet",
         "Mono-PhysNet (ScaleFree)",
     ]
+    n_epochs = epochs_override if epochs_override is not None else 180
 
     main_rows: list[dict[str, Any]] = []
     chem_rows: list[dict[str, Any]] = []
@@ -766,17 +895,24 @@ def run_module_b_ood(
             c for c in pack["cells"]
             if c["is_eol_valid"] == 1 and int(c["eol_official"]) > w0 and w_key in c["dem_by_w"]
         ]
-        # N0=50 runs 5 seeds across all 5 evaluation levels; N0=30/100 run 3 seeds across key levels
-        if w0 == 50:
-            seeds = [42, 102, 202, 302, 402]
-            eval_levels = ("L1_cell_random", "L2_cross_protocol", "L3_cross_temp", "L4_macro_chemistry", "L4_sub_chemistry")
+        # N0=50 runs 5 seeds across all 6 evaluation levels (incl. L4_lodo_dataset); N0=30/100 run 3 seeds across key levels
+        if eval_levels_override is not None:
+            eval_levels = eval_levels_override
+        elif w0 == 50:
+            eval_levels = ("L1_cell_random", "L2_cross_protocol", "L3_cross_temp", "L4_macro_chemistry", "L4_sub_chemistry", "L4_lodo_dataset")
         else:
-            seeds = [42, 102, 202]
             eval_levels = ("L1_cell_random", "L2_cross_protocol", "L3_cross_temp", "L4_macro_chemistry")
 
-        print(f"\n[Module B v2] Window N0={w0} | valid={len(valid_cells)} | seeds={len(seeds)} | levels={len(eval_levels)}", flush=True)
+        if seeds_override is not None:
+            seeds = seeds_override
+        elif w0 == 50:
+            seeds = [42, 102, 202, 302, 402]
+        else:
+            seeds = [42, 102, 202]
 
-        seq_arr = np.array([c["soh_curve"][:w0] for c in valid_cells], dtype=np.float32)
+        print(f"\n[Module B v2] Window N0={w0} | valid={len(valid_cells)} | seeds={len(seeds)} | levels={len(eval_levels)} | epochs={n_epochs}", flush=True)
+
+        seq_arr = np.array([get_causal_prefix(c, w0) for c in valid_cells], dtype=np.float32)
         q10_c, q50_c, q90_c = run_chronos_batch(pipe, [r.tolist() for r in seq_arr], pred_len=64)
 
         x_tab_list, x_sf_list, x_dq_list, x_ch_list = [], [], [], []
@@ -786,6 +922,11 @@ def run_module_b_ood(
         is_knee = np.array([int(c["has_knee"]) if c["is_full_traj_valid"] == 1 else 0 for c in valid_cells], dtype=int)
         sub_chems = np.array([c["chemistry_group"] for c in valid_cells])
         macro_chems = np.array([MACRO_MAP.get(c["chemistry_group"], c["chemistry_group"]) for c in valid_cells])
+        datasets_arr = np.array([c["dataset"] for c in valid_cells])
+        temp_bins_arr = np.array([
+            "low_le15" if float(c["temp_C"]) <= 15.0 else ("high_ge33" if float(c["temp_C"]) >= 33.0 else "mid_15_33")
+            for c in valid_cells
+        ])
 
         for i, c in enumerate(valid_cells):
             dem = [float(v) for v in c["dem_by_w"][w_key]]
@@ -814,22 +955,40 @@ def run_module_b_ood(
             folds, cgrps, n_folds = assign_folds_and_cal_groups(valid_cells, lvl)
             print(f"  Eval={lvl:20s} (folds={n_folds})", flush=True)
 
-            # Store seed-averaged per-cell predictions at N0=50 for paired Wilcoxon tests
+            # Store seed-averaged per-cell predictions and loss vectors at N0=50 for paired tests
             mean_cell_preds: dict[str, dict[str, np.ndarray]] = {}
+            mean_cell_losses: dict[str, dict[str, np.ndarray]] = {}
 
             for mname in all_models:
-                # Classical deterministic models (Dummy, Ridge, Severson, Chronos) run once; LightGBM & Neural run all seeds
-                m_seeds = [seeds[0]] if mname in ("Dummy-GeoMean", "Severson-ElasticNet", "Ridge-DEM+Mech", "Ridge (ScaleFree)", "Chronos-Bolt-ZS") else seeds
+                # Classical deterministic models run once; LightGBM & Neural run all seeds
+                m_seeds = [seeds[0]] if mname in ("Dummy-GeoMean", "Severson-ElasticNet", "Ridge-DEM+Mech", "Ridge (ScaleFree)", "Chronos-Bolt-ForecastStats+DEM4+Ridge") else seeds
                 X_use = X_sf if "ScaleFree" in mname else X_tab
                 is_hetero = "Mono-PhysNet" in mname
+                is_qopt = mname in ("LightGBM-Q(unweighted)", "LightGBM-Q(1/Y-wt)")
+                if mname == "Dummy-GeoMean":
+                    in_dim_val = 0
+                elif mname == "Severson-ElasticNet":
+                    in_dim_val = int(X_dq.shape[1])
+                elif mname == "Chronos-Bolt-ForecastStats+DEM4+Ridge":
+                    in_dim_val = int(X_ch.shape[1])
+                else:
+                    in_dim_val = int(X_use.shape[1])
 
                 seed_records_k5: list[dict[str, Any]] = []
                 seed_records_k2: list[dict[str, Any]] = []
                 seed_records_k10: list[dict[str, Any]] = []
+                subgroup_seed_records: dict[str, list[dict[str, dict[str, float]]]] = {}
                 raw_pred_acc = np.zeros(n_samples, dtype=float)
                 iw5_pred_acc = np.zeros(n_samples, dtype=float)
                 disc5_pred_acc = np.zeros(n_samples, dtype=float)
                 flat5_pred_acc = np.zeros(n_samples, dtype=float)
+                dro5_pred_acc = np.zeros(n_samples, dtype=float)
+                loss_acc: dict[str, np.ndarray] = {
+                    b: np.zeros(n_samples, dtype=float) for b in ("raw", "disc75", "flat90", "dro5", "iw")
+                }
+                n_clipped_tot = 0.0
+                n_total_tot = 0.0
+                zero_clamps: list[float] = []
 
                 for s_idx, base_seed in enumerate(m_seeds):
                     raw_log = np.zeros(n_samples, dtype=float)
@@ -838,6 +997,7 @@ def run_module_b_ood(
                     iw5_log = np.zeros(n_samples, dtype=float)
                     iw10_log = np.zeros(n_samples, dtype=float)
                     flat90_log = np.zeros(n_samples, dtype=float)
+                    dro5_log = np.zeros(n_samples, dtype=float)
                     qopt_k2_raw_log = np.zeros(n_samples, dtype=float)
                     qopt_k10_raw_log = np.zeros(n_samples, dtype=float)
                     evaluated = np.zeros(n_samples, dtype=bool)
@@ -851,6 +1011,10 @@ def run_module_b_ood(
                         # Group-aware 3-fold inner OOF conformal residuals strictly inside outer train fold
                         oof_errs: list[float] = []
                         oof_sigs: list[float] = []
+                        oof_preds_log: list[float] = []
+                        oof_y_log: list[float] = []
+                        oof_errs_k2: list[float] = []
+                        oof_errs_k10: list[float] = []
                         if mname != "Dummy-GeoMean":
                             tr_cgrps = cgrps[tr_idx]
                             use_grp = len(set(tr_cgrps.tolist())) >= 3
@@ -864,7 +1028,7 @@ def run_module_b_ood(
                                 if mname in neural_models:
                                     c_mu, c_sig = _train_gpu_eol(
                                         mname, X_use[s_tr], seq_arr[s_tr], y_log[s_tr],
-                                        X_use[s_cal], seq_arr[s_cal], device=device, seed=base_seed + f * 30 + inf,
+                                        X_use[s_cal], seq_arr[s_cal], device=device, seed=base_seed + f * 30 + inf, epochs=n_epochs,
                                     )
                                 else:
                                     c_mu = _predict_classical(
@@ -872,14 +1036,27 @@ def run_module_b_ood(
                                         X_use[s_cal], X_dq[s_cal], X_ch[s_cal], seed=base_seed + f * 30 + inf, q_opt=0.1667,
                                     )
                                     c_sig = np.ones_like(c_mu)
+                                    if is_qopt:
+                                        c_mu_k2 = _predict_classical(
+                                            mname, X_use[s_tr], X_dq[s_tr], X_ch[s_tr], cgrps[s_tr], y_log[s_tr],
+                                            X_use[s_cal], X_dq[s_cal], X_ch[s_cal], seed=base_seed + 500 + f * 30 + inf, q_opt=1.0 / 3.0,
+                                        )
+                                        c_mu_k10 = _predict_classical(
+                                            mname, X_use[s_tr], X_dq[s_tr], X_ch[s_tr], cgrps[s_tr], y_log[s_tr],
+                                            X_use[s_cal], X_dq[s_cal], X_ch[s_cal], seed=base_seed + 1000 + f * 30 + inf, q_opt=1.0 / 11.0,
+                                        )
+                                        oof_errs_k2.extend((c_mu_k2 - y_log[s_cal]).tolist())
+                                        oof_errs_k10.extend((c_mu_k10 - y_log[s_cal]).tolist())
                                 oof_errs.extend((c_mu - y_log[s_cal]).tolist())
                                 oof_sigs.extend(c_sig.tolist())
+                                oof_preds_log.extend(c_mu.tolist())
+                                oof_y_log.extend(y_log[s_cal].tolist())
 
                         # Outer fold fit
                         if mname in neural_models:
                             te_mu, te_sig = _train_gpu_eol(
                                 mname, X_use[tr_idx], seq_arr[tr_idx], y_log[tr_idx],
-                                X_use[te_idx], seq_arr[te_idx], device=device, seed=base_seed + 1000 + f,
+                                X_use[te_idx], seq_arr[te_idx], device=device, seed=base_seed + 1000 + f, epochs=n_epochs,
                             )
                         else:
                             te_mu = _predict_classical(
@@ -887,7 +1064,7 @@ def run_module_b_ood(
                                 X_use[te_idx], X_dq[te_idx], X_ch[te_idx], seed=base_seed + 1000 + f, q_opt=0.1667,
                             )
                             te_sig = np.ones_like(te_mu)
-                            if mname == "LightGBM-Q(opt)":
+                            if is_qopt:
                                 qopt_k2_raw_log[te_idx] = _predict_classical(
                                     mname, X_use[tr_idx], X_dq[tr_idx], X_ch[tr_idx], cgrps[tr_idx], y_log[tr_idx],
                                     X_use[te_idx], X_dq[te_idx], X_ch[te_idx], seed=base_seed + 1500 + f, q_opt=1.0 / 3.0,
@@ -903,23 +1080,35 @@ def run_module_b_ood(
 
                         scales_arg = oof_sigs if is_hetero else None
                         if oof_errs:
-                            q_iw2 = core.iw_apcs_shift_from_residuals(oof_errs, scales_arg, kappa=2.0)
-                            q_iw5 = core.iw_apcs_shift_from_residuals(oof_errs, scales_arg, kappa=5.0)
-                            q_iw10 = core.iw_apcs_shift_from_residuals(oof_errs, scales_arg, kappa=10.0)
+                            q_iw2 = core.iw_apcs_shift_from_residuals(oof_errs_k2 if is_qopt else oof_errs, scales_arg, kappa=2.0)
+                            diag5 = core.iw_apcs_shift_with_diag(oof_errs, scales_arg, kappa=5.0)
+                            q_iw5 = diag5["q_shift"]
+                            n_clipped_tot += diag5["n_clipped"]
+                            n_total_tot += diag5["n_total"]
+                            zero_clamps.append(diag5["zero_clamp_triggered"])
+                            q_iw10 = core.iw_apcs_shift_from_residuals(oof_errs_k10 if is_qopt else oof_errs, scales_arg, kappa=10.0)
                             std_scores = [(e / max(1e-4, sg)) if is_hetero else e for e, sg in zip(oof_errs, oof_sigs)]
                             q_flat90 = max(0.0, core.percentile_linear(std_scores, 90.0))
+                            q_dro5 = core.direct_oof_risk_opt_shift(
+                                oof_errs, scales_arg, kappa=5.0,
+                                oof_preds_log=oof_preds_log, oof_y_log=oof_y_log,
+                            )
                         else:
-                            q_iw2 = q_iw5 = q_iw10 = q_flat90 = 0.0
+                            q_iw2 = q_iw5 = q_iw10 = q_flat90 = q_dro5 = 0.0
 
-                        iw2_log[te_idx] = np.clip(te_mu - q_iw2 * te_sig, 2.0, 9.5)
+                        mu_k2 = qopt_k2_raw_log[te_idx] if is_qopt else te_mu
+                        mu_k10 = qopt_k10_raw_log[te_idx] if is_qopt else te_mu
+                        iw2_log[te_idx] = np.clip(mu_k2 - q_iw2 * te_sig, 2.0, 9.5)
                         iw5_log[te_idx] = np.clip(te_mu - q_iw5 * te_sig, 2.0, 9.5)
-                        iw10_log[te_idx] = np.clip(te_mu - q_iw10 * te_sig, 2.0, 9.5)
+                        iw10_log[te_idx] = np.clip(mu_k10 - q_iw10 * te_sig, 2.0, 9.5)
                         flat90_log[te_idx] = np.clip(te_mu - q_flat90 * te_sig, 2.0, 9.5)
+                        dro5_log[te_idx] = np.clip(te_mu - q_dro5 * te_sig, 2.0, 9.5)
 
                     ev = np.flatnonzero(evaluated)
                     raw_eol = np.exp(raw_log[ev])
                     disc75_eol = raw_eol * 0.75
                     flat90_eol = np.exp(flat90_log[ev])
+                    dro5_eol = np.exp(dro5_log[ev])
                     iw2_eol = np.exp(iw2_log[ev])
                     iw5_eol = np.exp(iw5_log[ev])
                     iw10_eol = np.exp(iw10_log[ev])
@@ -930,23 +1119,52 @@ def run_module_b_ood(
                     iw5_pred_acc[ev] += iw5_eol / len(m_seeds)
                     disc5_pred_acc[ev] += disc75_eol / len(m_seeds)
                     flat5_pred_acc[ev] += flat90_eol / len(m_seeds)
+                    dro5_pred_acc[ev] += dro5_eol / len(m_seeds)
 
                     seed_eval = base_seed + 7000 + w0
                     mk5_raw = compute_metrics_v2(raw_eol, tru_ev, k_ev, kappa=5.0, seed=seed_eval)
                     mk5_d75 = compute_metrics_v2(disc75_eol, tru_ev, k_ev, kappa=5.0, seed=seed_eval)
                     mk5_f90 = compute_metrics_v2(flat90_eol, tru_ev, k_ev, kappa=5.0, seed=seed_eval)
+                    mk5_dro = compute_metrics_v2(dro5_eol, tru_ev, k_ev, kappa=5.0, seed=seed_eval)
                     mk5_iw = compute_metrics_v2(iw5_eol, tru_ev, k_ev, kappa=5.0, seed=seed_eval)
-                    seed_records_k5.append({"raw": mk5_raw, "disc75": mk5_d75, "flat90": mk5_f90, "iw": mk5_iw})
+                    seed_records_k5.append({"raw": mk5_raw, "disc75": mk5_d75, "flat90": mk5_f90, "dro5": mk5_dro, "iw": mk5_iw})
+                    for bkey, mk_obj in (("raw", mk5_raw), ("disc75", mk5_d75), ("flat90", mk5_f90), ("dro5", mk5_dro), ("iw", mk5_iw)):
+                        loss_acc[bkey][ev] += mk_obj["loss_vec"] / len(m_seeds)
 
-                    r2_arr = np.exp(qopt_k2_raw_log[ev]) if mname == "LightGBM-Q(opt)" else raw_eol
+                    r2_arr = np.exp(qopt_k2_raw_log[ev]) if is_qopt else raw_eol
                     mk2_raw = compute_metrics_v2(r2_arr, tru_ev, k_ev, kappa=2.0, seed=seed_eval)
                     mk2_iw = compute_metrics_v2(iw2_eol, tru_ev, k_ev, kappa=2.0, seed=seed_eval)
                     seed_records_k2.append({"raw": mk2_raw, "iw": mk2_iw})
 
-                    r10_arr = np.exp(qopt_k10_raw_log[ev]) if mname == "LightGBM-Q(opt)" else raw_eol
+                    r10_arr = np.exp(qopt_k10_raw_log[ev]) if is_qopt else raw_eol
                     mk10_raw = compute_metrics_v2(r10_arr, tru_ev, k_ev, kappa=10.0, seed=seed_eval)
                     mk10_iw = compute_metrics_v2(iw10_eol, tru_ev, k_ev, kappa=10.0, seed=seed_eval)
                     seed_records_k10.append({"raw": mk10_raw, "iw": mk10_iw})
+
+                    # Per-seed subgroup evaluation (consistent with main_rows & Wilcoxon)
+                    if w0 == 50 and lvl in ("L3_cross_temp", "L4_macro_chemistry", "L4_sub_chemistry"):
+                        if lvl == "L3_cross_temp":
+                            grp_arr = temp_bins_arr[ev]
+                        elif lvl == "L4_macro_chemistry":
+                            grp_arr = macro_chems[ev]
+                        else:
+                            grp_arr = sub_chems[ev]
+                        for grp_val in sorted(set(grp_arr.tolist())):
+                            gmask = grp_arr == grp_val
+                            subgroup_seed_records.setdefault(grp_val, []).append({
+                                "raw": compute_metrics_v2(raw_eol[gmask], tru_ev[gmask], k_ev[gmask], kappa=5.0, seed=seed_eval + 900),
+                                "flat90": compute_metrics_v2(flat90_eol[gmask], tru_ev[gmask], k_ev[gmask], kappa=5.0, seed=seed_eval + 900),
+                                "dro5": compute_metrics_v2(dro5_eol[gmask], tru_ev[gmask], k_ev[gmask], kappa=5.0, seed=seed_eval + 900),
+                                "iw": compute_metrics_v2(iw5_eol[gmask], tru_ev[gmask], k_ev[gmask], kappa=5.0, seed=seed_eval + 900),
+                            })
+                        if lvl == "L4_sub_chemistry":
+                            nz_mask = sub_chems[ev] != "Zn-ion"
+                            subgroup_seed_records.setdefault("ALL_EXCL_ZN_ION", []).append({
+                                "raw": compute_metrics_v2(raw_eol[nz_mask], tru_ev[nz_mask], k_ev[nz_mask], kappa=5.0, seed=seed_eval + 901),
+                                "flat90": compute_metrics_v2(flat90_eol[nz_mask], tru_ev[nz_mask], k_ev[nz_mask], kappa=5.0, seed=seed_eval + 901),
+                                "dro5": compute_metrics_v2(dro5_eol[nz_mask], tru_ev[nz_mask], k_ev[nz_mask], kappa=5.0, seed=seed_eval + 901),
+                                "iw": compute_metrics_v2(iw5_eol[nz_mask], tru_ev[nz_mask], k_ev[nz_mask], kappa=5.0, seed=seed_eval + 901),
+                            })
 
                 # Aggregate Mean & Std across seeds
                 def agg(recs, branch, metric, dec=2):
@@ -967,10 +1185,19 @@ def run_module_b_ood(
                 d75_cov_m, _ = agg(seed_records_k5, "disc75", "emp_cov", 2)
                 d75_cvar_m, _ = agg(seed_records_k5, "disc75", "cvar5", 4)
 
+                f90_m, _ = agg(seed_records_k5, "flat90", "mape", 2)
+                f90_med_m, _ = agg(seed_records_k5, "flat90", "medape", 2)
                 f90_loss_m, _ = agg(seed_records_k5, "flat90", "asym_loss", 4)
                 f90_ov_m, _ = agg(seed_records_k5, "flat90", "over25", 2)
                 f90_cov_m, _ = agg(seed_records_k5, "flat90", "emp_cov", 2)
                 f90_cvar_m, _ = agg(seed_records_k5, "flat90", "cvar5", 4)
+
+                dro_m, _ = agg(seed_records_k5, "dro5", "mape", 2)
+                dro_med_m, _ = agg(seed_records_k5, "dro5", "medape", 2)
+                dro_loss_m, _ = agg(seed_records_k5, "dro5", "asym_loss", 4)
+                dro_ov_m, _ = agg(seed_records_k5, "dro5", "over25", 2)
+                dro_cov_m, _ = agg(seed_records_k5, "dro5", "emp_cov", 2)
+                dro_cvar_m, _ = agg(seed_records_k5, "dro5", "cvar5", 4)
 
                 iw_m, _ = agg(seed_records_k5, "iw", "mape", 2)
                 iw_med_m, _ = agg(seed_records_k5, "iw", "medape", 2)
@@ -987,95 +1214,154 @@ def run_module_b_ood(
                 k10_iw_l, _ = agg(seed_records_k10, "iw", "asym_loss", 4)
 
                 main_rows.append({
-                    "window_n0": w0, "eval_level": lvl, "model": mname,
+                    "window_n0": w0, "eval_level": lvl, "model": mname, "input_dim": in_dim_val,
+                    "seq_len": w0 if mname == "PatchTST-1D" else 0,
                     "n_evaluated": int(n_samples), "n_seeds": len(m_seeds),
                     "raw_mape": rm_m, "raw_mape_std": rm_s, "raw_medape": rmed_m, "raw_rmsle": rrms_m,
                     "raw_acc15": racc_m, "raw_over25": rov_m, "raw_emp_cov": rcov_m,
                     "raw_loss_k5": rloss_m, "raw_loss_k5_std": rloss_s, "raw_cvar5_k5": rcvar_m,
                     "disc75_over25": d75_ov_m, "disc75_emp_cov": d75_cov_m, "disc75_loss_k5": d75_loss_m, "disc75_cvar5_k5": d75_cvar_m,
+                    "flat90_mape": f90_m, "flat90_medape": f90_med_m,
                     "flat90_over25": f90_ov_m, "flat90_emp_cov": f90_cov_m, "flat90_loss_k5": f90_loss_m, "flat90_cvar5_k5": f90_cvar_m,
+                    "dro5_mape": dro_m, "dro5_medape": dro_med_m,
+                    "dro5_over25": dro_ov_m, "dro5_emp_cov": dro_cov_m, "dro5_loss_k5": dro_loss_m, "dro5_cvar5_k5": dro_cvar_m,
                     "iw5_mape": iw_m, "iw5_medape": iw_med_m, "iw5_rmsle": iw_rms_m,
                     "iw5_over25": iw_ov_m, "iw5_knee_over25": iw_kov_m, "iw5_emp_cov": iw_cov_m,
                     "iw5_loss_k5": iw_loss_m, "iw5_loss_k5_std": iw_loss_s, "iw5_cvar5_k5": iw_cvar_m,
                     "iw_red_vs_raw_pct": round(100.0 * (rloss_m - iw_loss_m) / max(1e-9, rloss_m), 2),
                     "iw_red_vs_disc75_pct": round(100.0 * (d75_loss_m - iw_loss_m) / max(1e-9, d75_loss_m), 2),
+                    "iw_red_vs_flat90_pct": round(100.0 * (f90_loss_m - iw_loss_m) / max(1e-9, f90_loss_m), 2),
+                    "iw_red_vs_dro5_pct": round(100.0 * (dro_loss_m - iw_loss_m) / max(1e-9, dro_loss_m), 2),
+                    "iw_clip_frac": round(n_clipped_tot / max(1.0, n_total_tot), 5) if n_total_tot > 0 else 0.0,
+                    "iw_zero_clamp_frac": round(float(np.mean(zero_clamps)), 4) if zero_clamps else 0.0,
                     "raw_loss_k2": k2_raw_l, "iw2_loss_k2": k2_iw_l,
                     "raw_loss_k10": k10_raw_l, "iw10_loss_k10": k10_iw_l,
                 })
 
                 mean_cell_preds[mname] = {
-                    "raw": raw_pred_acc, "iw5": iw5_pred_acc, "disc75": disc5_pred_acc, "flat90": flat5_pred_acc
+                    "raw": raw_pred_acc, "iw5": iw5_pred_acc, "disc75": disc5_pred_acc,
+                    "flat90": flat5_pred_acc, "dro5": dro5_pred_acc,
                 }
+                mean_cell_losses[mname] = loss_acc
 
-                # Subgroup breakdown for L4 levels at N0=50
-                if w0 == 50 and lvl in ("L4_macro_chemistry", "L4_sub_chemistry"):
-                    grp_arr = macro_chems if lvl == "L4_macro_chemistry" else sub_chems
-                    for grp_val in sorted(set(grp_arr.tolist())):
-                        gmask = grp_arr == grp_val
-                        mg_r = compute_metrics_v2(raw_pred_acc[gmask], y_eol[gmask], is_knee[gmask], kappa=5.0, seed=9000)
-                        mg_iw = compute_metrics_v2(iw5_pred_acc[gmask], y_eol[gmask], is_knee[gmask], kappa=5.0, seed=9000)
+                # Subgroup breakdown for L3_cross_temp, L4_macro_chemistry, L4_sub_chemistry at N0=50 (seed-averaged)
+                if w0 == 50 and lvl in ("L3_cross_temp", "L4_macro_chemistry", "L4_sub_chemistry"):
+                    grp_counts = (
+                        temp_bins_arr if lvl == "L3_cross_temp"
+                        else (macro_chems if lvl == "L4_macro_chemistry" else sub_chems)
+                    )
+                    for grp_val, recs in subgroup_seed_records.items():
+                        n_grp = int(np.sum(sub_chems != "Zn-ion")) if grp_val == "ALL_EXCL_ZN_ION" else int(np.sum(grp_counts == grp_val))
                         chem_rows.append({
-                            "level": lvl, "heldout_group": grp_val, "model": mname, "n_cells": int(np.sum(gmask)),
-                            "raw_mape": round(mg_r["mape"], 2), "raw_medape": round(mg_r["medape"], 2),
-                            "raw_rmsle": round(mg_r["rmsle"], 4), "raw_over25": round(mg_r["over25"], 2),
-                            "raw_loss_k5": round(mg_r["asym_loss"], 4),
-                            "iw5_mape": round(mg_iw["mape"], 2), "iw5_medape": round(mg_iw["medape"], 2),
-                            "iw5_rmsle": round(mg_iw["rmsle"], 4), "iw5_over25": round(mg_iw["over25"], 2),
-                            "iw5_emp_cov": round(mg_iw["emp_cov"], 2), "iw5_loss_k5": round(mg_iw["asym_loss"], 4),
+                            "level": lvl, "heldout_group": grp_val, "model": mname, "n_cells": n_grp,
+                            "raw_mape": agg(recs, "raw", "mape", 2)[0],
+                            "raw_medape": agg(recs, "raw", "medape", 2)[0],
+                            "raw_rmsle": agg(recs, "raw", "rmsle", 4)[0],
+                            "raw_over25": agg(recs, "raw", "over25", 2)[0],
+                            "raw_loss_k5": agg(recs, "raw", "asym_loss", 4)[0],
+                            "flat90_over25": agg(recs, "flat90", "over25", 2)[0],
+                            "flat90_loss_k5": agg(recs, "flat90", "asym_loss", 4)[0],
+                            "dro5_over25": agg(recs, "dro5", "over25", 2)[0],
+                            "dro5_loss_k5": agg(recs, "dro5", "asym_loss", 4)[0],
+                            "iw5_mape": agg(recs, "iw", "mape", 2)[0],
+                            "iw5_medape": agg(recs, "iw", "medape", 2)[0],
+                            "iw5_rmsle": agg(recs, "iw", "rmsle", 4)[0],
+                            "iw5_over25": agg(recs, "iw", "over25", 2)[0],
+                            "iw5_emp_cov": agg(recs, "iw", "emp_cov", 2)[0],
+                            "iw5_loss_k5": agg(recs, "iw", "asym_loss", 4)[0],
                         })
 
-                    # Explicit Excl. Zn-ion honest aggregate under L4_sub_chemistry
-                    if lvl == "L4_sub_chemistry":
-                        nz_mask = sub_chems != "Zn-ion"
-                        mnz_r = compute_metrics_v2(raw_pred_acc[nz_mask], y_eol[nz_mask], is_knee[nz_mask], kappa=5.0, seed=9001)
-                        mnz_iw = compute_metrics_v2(iw5_pred_acc[nz_mask], y_eol[nz_mask], is_knee[nz_mask], kappa=5.0, seed=9001)
-                        chem_rows.append({
-                            "level": lvl, "heldout_group": "ALL_EXCL_ZN_ION", "model": mname, "n_cells": int(np.sum(nz_mask)),
-                            "raw_mape": round(mnz_r["mape"], 2), "raw_medape": round(mnz_r["medape"], 2),
-                            "raw_rmsle": round(mnz_r["rmsle"], 4), "raw_over25": round(mnz_r["over25"], 2),
-                            "raw_loss_k5": round(mnz_r["asym_loss"], 4),
-                            "iw5_mape": round(mnz_iw["mape"], 2), "iw5_medape": round(mnz_iw["medape"], 2),
-                            "iw5_rmsle": round(mnz_iw["rmsle"], 4), "iw5_over25": round(mnz_iw["over25"], 2),
-                            "iw5_emp_cov": round(mnz_iw["emp_cov"], 2), "iw5_loss_k5": round(mnz_iw["asym_loss"], 4),
-                        })
-
-            # Paired Wilcoxon tests at N0=50 across models & calibration wrappers
+            # Paired Wilcoxon tests + dataset-clustered bootstrap at N0=50 using exact seed-averaged loss vectors
             if w0 == 50:
-                for m_ref in ("LightGBM-Point", "iTransformer-Tab", "MLP-Deep", "Chronos-Bolt-ZS", "Mono-PhysNet"):
-                    p_obj = mean_cell_preds[m_ref]
-                    lv_raw = compute_metrics_v2(p_obj["raw"], y_eol, is_knee, kappa=5.0, seed=1)["loss_vec"]
-                    lv_d75 = compute_metrics_v2(p_obj["disc75"], y_eol, is_knee, kappa=5.0, seed=1)["loss_vec"]
-                    lv_iw = compute_metrics_v2(p_obj["iw5"], y_eol, is_knee, kappa=5.0, seed=1)["loss_vec"]
-                    _, p_raw = wilcoxon(lv_iw, lv_raw, alternative="less")
-                    _, p_d75 = wilcoxon(lv_iw, lv_d75, alternative="less")
-                    wilcoxon_rows.append({
-                        "eval_level": lvl, "model": m_ref,
-                        "iw_vs_raw_p": float(p_raw), "iw_vs_disc75_p": float(p_d75),
-                    })
+                lvl_rows: list[dict[str, Any]] = []
+                for m_ref in ("LightGBM-Point", "iTransformer-Tab", "MLP-Deep", "Chronos-Bolt-ForecastStats+DEM4+Ridge", "Mono-PhysNet"):
+                    lv_iw = mean_cell_losses[m_ref]["iw"]
+                    for bkey in ("raw", "disc75", "flat90", "dro5"):
+                        lv_base = mean_cell_losses[m_ref][bkey]
+                        diff_vec = lv_iw - lv_base
+                        sd_diff = float(np.std(diff_vec, ddof=1)) if len(diff_vec) > 1 else 0.0
+                        if np.all(diff_vec == 0.0):
+                            cohen_d = 0.0
+                            is_deg_sd = 0
+                        elif sd_diff <= 1e-12:
+                            cohen_d = float("nan")
+                            is_deg_sd = 1
+                        else:
+                            cohen_d = float(np.mean(diff_vec) / sd_diff)
+                            is_deg_sd = 0
+                        p_less, p_greater, p_two = _safe_wilcoxon(lv_iw, lv_base)
+                        c_win, c_lo, c_hi = _cluster_bootstrap_diff(lv_iw, lv_base, datasets_arr, n_boot=1000, seed=42)
+                        lvl_rows.append({
+                            "eval_level": lvl, "model": m_ref, "baseline": bkey,
+                            "iw_mean_loss": round(float(np.mean(lv_iw)), 8),
+                            "base_mean_loss": round(float(np.mean(lv_base)), 8),
+                            "mean_diff": round(float(np.mean(diff_vec)), 8),
+                            "wilcoxon_p_less": float(p_less),
+                            "wilcoxon_p_greater": float(p_greater),
+                            "wilcoxon_p_two_sided": float(p_two),
+                            "holm_p_two_sided": float("nan"),
+                            "cohen_d_paired": round(cohen_d, 8) if np.isfinite(cohen_d) else float("nan"),
+                            "is_degenerate_sd": is_deg_sd,
+                            "cluster_boot_win_pct": c_win,
+                            "cluster_boot_diff_ci95_lo": c_lo,
+                            "cluster_boot_diff_ci95_hi": c_hi,
+                        })
+                # Holm-Bonferroni correction across tests within each eval_level
+                finite_idx = [i for i, r in enumerate(lvl_rows) if np.isfinite(r["wilcoxon_p_two_sided"])]
+                m_tests = len(finite_idx)
+                if m_tests > 0:
+                    sorted_idx = sorted(finite_idx, key=lambda idx: lvl_rows[idx]["wilcoxon_p_two_sided"])
+                    prev_adj = 0.0
+                    for rank, idx in enumerate(sorted_idx):
+                        adj = min(1.0, (m_tests - rank) * lvl_rows[idx]["wilcoxon_p_two_sided"])
+                        adj = max(prev_adj, adj)
+                        prev_adj = adj
+                        lvl_rows[idx]["holm_p_two_sided"] = float(adj)
+                wilcoxon_rows.extend(lvl_rows)
 
-    pd.DataFrame(main_rows).to_csv(RESULTS_DIR / "gpu_v2_eol_benchmark.csv", index=False)
-    pd.DataFrame(chem_rows).to_csv(RESULTS_DIR / "gpu_v2_chemistry_ood.csv", index=False)
-    pd.DataFrame(wilcoxon_rows).to_csv(RESULTS_DIR / "gpu_v2_wilcoxon.csv", index=False)
-    print(f"\n[OK] Saved gpu_v2_eol_benchmark.csv ({len(main_rows)} rows), gpu_v2_chemistry_ood.csv ({len(chem_rows)} rows)")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(main_rows).to_csv(out_dir / "gpu_v2_eol_benchmark.csv", index=False)
+    pd.DataFrame(chem_rows).to_csv(out_dir / "gpu_v2_chemistry_ood.csv", index=False)
+    pd.DataFrame(wilcoxon_rows).to_csv(out_dir / "gpu_v2_wilcoxon.csv", index=False)
+    print(f"\n[OK] Saved {out_dir / 'gpu_v2_eol_benchmark.csv'} ({len(main_rows)} rows), {out_dir / 'gpu_v2_chemistry_ood.csv'} ({len(chem_rows)} rows)")
     return {"n_eol_rows": len(main_rows), "n_chem_rows": len(chem_rows), "wilcoxon": wilcoxon_rows}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bulletproof v2 RTX 5060 GPU Benchmark")
     parser.add_argument("--pack", type=str, default=str(PROJECT_ROOT / "data" / "processed" / "battery_audit_pack_v2.zlib"))
+    parser.add_argument("--smoke-test", action="store_true", help="Run fast 30s smoke test into scratch/smoke_out")
+    parser.add_argument("--epochs-override", type=int, default=None)
+    parser.add_argument("--out-dir", type=str, default=None)
     args = parser.parse_args()
 
     t0 = time.time()
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.out_dir) if args.out_dir else (
+        Path(r"C:\Users\77331\.gemini\antigravity\brain\0d7dd5ad-3489-4219-9fc5-4e65b266c50e\scratch\smoke_out")
+        if args.smoke_test else RESULTS_DIR
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[GPU v2 Benchmark] Device={device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})", flush=True)
+    print(f"[GPU v2 Benchmark] Device={device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}) | smoke={args.smoke_test}", flush=True)
 
     pack = core.load_battery_pack(Path(args.pack))
     from chronos import BaseChronosPipeline
     pipe = BaseChronosPipeline.from_pretrained("amazon/chronos-bolt-mini", device_map=str(device), dtype=torch.float32)
 
-    mod_a = run_module_a_trajectory(pack, pipe, device, n0=50, horizon=64, seeds=[42, 102, 202])
-    mod_b = run_module_b_ood(pack, pipe, device, windows=[30, 50, 100])
+    if args.smoke_test:
+        mod_a = run_module_a_trajectory(
+            pack, pipe, device, n0=50, horizon=64, seeds=[42, 102], epochs_a=3,
+            eval_levels_a=("L1_cell_random",), out_dir=out_dir,
+        )
+        mod_b = run_module_b_ood(
+            pack, pipe, device, windows=[50], epochs_override=3,
+            eval_levels_override=("L1_cell_random", "L3_cross_temp", "L4_lodo_dataset"),
+            seeds_override=[42, 102], out_dir=out_dir,
+        )
+    else:
+        ep = args.epochs_override if args.epochs_override is not None else 180
+        mod_a = run_module_a_trajectory(pack, pipe, device, n0=50, horizon=64, seeds=[42, 102, 202], epochs_a=ep, out_dir=out_dir)
+        mod_b = run_module_b_ood(pack, pipe, device, windows=[30, 50, 100], epochs_override=ep, out_dir=out_dir)
 
     summary = {
         "pack_path": args.pack,
@@ -1085,7 +1371,7 @@ def main() -> None:
         "module_a": mod_a,
         "module_b": mod_b,
     }
-    (RESULTS_DIR / "gpu_v2_benchmark_summary.json").write_text(
+    (out_dir / "gpu_v2_benchmark_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"\n[DONE] GPU v2 Benchmark completed in {time.time() - t0:.1f}s.")

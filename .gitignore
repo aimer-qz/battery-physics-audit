@@ -42,3 +42,5 @@ src/build_paper2_review_pack.py
 src/validate_and_package_paper.py
 results/archive_v1/
 *.log
+
+_backup_v1_submitted/
